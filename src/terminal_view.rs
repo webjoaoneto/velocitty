@@ -1285,8 +1285,15 @@ impl TermTab {
         }
 
         let ks = &event.keystroke;
-        // Platform command shortcuts on macOS (Cmd+*) are handled by GPUI actions, not PTY
-        if cfg!(target_os = "macos") && ks.modifiers.platform {
+        // Platform command shortcuts on macOS (Cmd+*) are handled by GPUI actions,
+        // except Natural Text Editing line shortcuts (Cmd+Left/Right/Backspace/Delete).
+        let is_mac_line_edit = cfg!(target_os = "macos")
+            && ks.modifiers.platform
+            && !ks.modifiers.alt
+            && !ks.modifiers.control
+            && !ks.modifiers.shift
+            && matches!(ks.key.as_str(), "left" | "right" | "backspace" | "delete");
+        if cfg!(target_os = "macos") && ks.modifiers.platform && !is_mac_line_edit {
             return;
         }
 
@@ -2786,11 +2793,29 @@ pub(crate) fn extract_local_file_link(
 }
 
 fn encode_keystroke(ks: &gpui::Keystroke, mode: TermMode) -> Option<Vec<u8>> {
+    encode_keystroke_for_os(ks, mode, cfg!(target_os = "macos"))
+}
+
+fn encode_keystroke_for_os(
+    ks: &gpui::Keystroke,
+    mode: TermMode,
+    is_macos: bool,
+) -> Option<Vec<u8>> {
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let mods = &ks.modifiers;
     let mod_param = 1 + (mods.shift as u8) + ((mods.alt as u8) * 2) + ((mods.control as u8) * 4);
 
     let key = ks.key.as_str();
+
+    if is_macos && mods.platform && !mods.alt && !mods.control && !mods.shift {
+        return match key {
+            "left" => Some(vec![0x01]),
+            "right" => Some(vec![0x05]),
+            "backspace" => Some(vec![0x15]),
+            "delete" => Some(vec![0x0b]),
+            _ => None,
+        };
+    }
 
     if mods.control && !mods.platform {
         if key.len() == 1 {
@@ -2842,9 +2867,11 @@ fn encode_keystroke(ks: &gpui::Keystroke, mode: TermMode) -> Option<Vec<u8>> {
         }
     };
 
+    let alt_word_mod = mods.alt && !mods.control && !mods.shift && !mods.platform;
+
     let seq = match key {
         "enter" => {
-            if mods.alt {
+            if (mods.alt || mods.shift) && !mods.control && !mods.platform {
                 vec![0x1b, b'\r']
             } else {
                 vec![b'\r']
@@ -2864,12 +2891,30 @@ fn encode_keystroke(ks: &gpui::Keystroke, mode: TermMode) -> Option<Vec<u8>> {
         "escape" => vec![0x1b],
         "up" => csi_dir(b'A'),
         "down" => csi_dir(b'B'),
-        "right" => csi_dir(b'C'),
-        "left" => csi_dir(b'D'),
+        "right" => {
+            if alt_word_mod {
+                b"\x1bf".to_vec()
+            } else {
+                csi_dir(b'C')
+            }
+        }
+        "left" => {
+            if alt_word_mod {
+                b"\x1bb".to_vec()
+            } else {
+                csi_dir(b'D')
+            }
+        }
         "home" => csi_dir(b'H'),
         "end" => csi_dir(b'F'),
         "insert" => csi_tilde(2),
-        "delete" => csi_tilde(3),
+        "delete" => {
+            if alt_word_mod {
+                b"\x1bd".to_vec()
+            } else {
+                csi_tilde(3)
+            }
+        }
         "pageup" => csi_tilde(5),
         "pagedown" => csi_tilde(6),
         "f1" => {
@@ -2909,7 +2954,7 @@ fn encode_keystroke(ks: &gpui::Keystroke, mode: TermMode) -> Option<Vec<u8>> {
         "f11" => fkey("\x1b[23~", 23),
         "f12" => fkey("\x1b[24~", 24),
         _ => {
-            if mods.alt && !cfg!(target_os = "macos") {
+            if mods.alt && !is_macos {
                 if let Some(ch) = ks.key_char.as_deref()
                     && !ch.is_empty()
                 {
@@ -3180,5 +3225,81 @@ mod tests {
         assert_eq!(extract_local_file_link(line, target_missing, &dir), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iterm2_text_editing_keystrokes_match_macos_expectations() {
+        let mk = |key: &str, mods: gpui::Modifiers| gpui::Keystroke {
+            modifiers: mods,
+            key: key.to_string(),
+            key_char: None,
+        };
+        let alt = gpui::Modifiers::alt();
+        let cmd = gpui::Modifiers::command();
+        let shift = gpui::Modifiers::shift();
+        let ctrl = gpui::Modifiers::control();
+        let mode = TermMode::NONE;
+
+        // Option + Arrows / Backspace / Delete -> word navigation & deletion (ESC b / f / DEL / d)
+        assert_eq!(
+            encode_keystroke_for_os(&mk("left", alt), mode, true),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke_for_os(&mk("right", alt), mode, true),
+            Some(b"\x1bf".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke_for_os(&mk("backspace", alt), mode, true),
+            Some(vec![0x1b, 0x7f])
+        );
+        assert_eq!(
+            encode_keystroke_for_os(&mk("delete", alt), mode, true),
+            Some(b"\x1bd".to_vec())
+        );
+
+        // Cmd + Arrows / Backspace / Delete on macOS -> Ctrl+A / E / U / K
+        assert_eq!(
+            encode_keystroke_for_os(&mk("left", cmd), mode, true),
+            Some(vec![0x01])
+        );
+        assert_eq!(
+            encode_keystroke_for_os(&mk("right", cmd), mode, true),
+            Some(vec![0x05])
+        );
+        assert_eq!(
+            encode_keystroke_for_os(&mk("backspace", cmd), mode, true),
+            Some(vec![0x15])
+        );
+        assert_eq!(
+            encode_keystroke_for_os(&mk("delete", cmd), mode, true),
+            Some(vec![0x0b])
+        );
+        // Other Cmd shortcuts stay None (handled by GPUI actions)
+        assert_eq!(encode_keystroke_for_os(&mk("c", cmd), mode, true), None);
+
+        // Shift+Enter / Option+Enter -> ESC CR (multiline prompt newline)
+        assert_eq!(
+            encode_keystroke_for_os(&mk("enter", shift), mode, true),
+            Some(vec![0x1b, b'\r'])
+        );
+        assert_eq!(
+            encode_keystroke_for_os(&mk("enter", alt), mode, true),
+            Some(vec![0x1b, b'\r'])
+        );
+
+        // Ctrl+Left/Right and Option+Up/Down preserve CSI modifiers
+        assert_eq!(
+            encode_keystroke_for_os(&mk("left", ctrl), mode, true),
+            Some(b"\x1b[1;5D".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke_for_os(&mk("right", ctrl), mode, false),
+            Some(b"\x1b[1;5C".to_vec())
+        );
+        assert_eq!(
+            encode_keystroke_for_os(&mk("up", alt), mode, true),
+            Some(b"\x1b[1;3A".to_vec())
+        );
     }
 }
