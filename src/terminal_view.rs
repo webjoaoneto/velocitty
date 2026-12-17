@@ -14,7 +14,7 @@ use gpui::{
     EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollDelta, ScrollEvent, SharedString, StrikethroughStyle, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, anchored, canvas, div, fill, font, outline, prelude::*, px, svg,
+    UnderlineStyle, Window, anchored, canvas, div, fill, outline, prelude::*, px, svg,
 };
 use regex::Regex;
 
@@ -25,6 +25,7 @@ use crate::agent_hooks::{
 use crate::ai_contexts::AgentProfile;
 use crate::config::{CursorBlink, CursorShape, ScrollbarVisibility, Settings, home_dir};
 use crate::custom_tabs::{CustomTabEntry, CustomTabSnapshot};
+use crate::fonts::{snap_cell, terminal_font};
 use crate::i18n::tr;
 use crate::palette::{CustomColor, PaletteScheme, RgbColor};
 use crate::shell::{
@@ -253,7 +254,7 @@ struct RenderFrame {
     cell_width: Pixels,
     line_height: Pixels,
     font_size: Pixels,
-    font_family: SharedString,
+    font: Font,
     bg_color: Hsla,
     fg_color: Hsla,
     rows_data: Vec<RowRenderData>,
@@ -1742,9 +1743,8 @@ impl TermTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> RenderFrame {
-        let font_family: SharedString = self.settings.effective_font_family().to_string().into();
-        let font_size = px(self.settings.effective_font_size());
-        let regular_font = font(font_family.clone());
+        let mut font_size = px(self.settings.effective_font_size());
+        let regular_font = terminal_font(self.settings.effective_font_family());
         let text_system = window.text_system().clone();
         let font_id = text_system.resolve_font(&regular_font);
 
@@ -1752,7 +1752,18 @@ impl TermTab {
             .advance(font_id, font_size, 'M')
             .map(|s| s.width)
             .unwrap_or_else(|_| font_size * 0.6);
-        let cell_width = (raw_width * self.settings.column_spacing).max(px(4.0));
+        let mut cell_width = raw_width * self.settings.column_spacing;
+        if cfg!(target_os = "linux") {
+            let (cell, size) = snap_cell(
+                f32::from(raw_width),
+                f32::from(font_size),
+                self.settings.column_spacing,
+                window.scale_factor(),
+            );
+            cell_width = px(cell);
+            font_size = px(size);
+        }
+        let cell_width = cell_width.max(px(4.0));
         let line_height = (font_size * 1.35 * self.settings.line_spacing)
             .ceil()
             .max(px(10.0));
@@ -1928,7 +1939,7 @@ impl TermTab {
             cell_width,
             line_height,
             font_size,
-            font_family,
+            font: regular_font,
             bg_color: default_bg,
             fg_color: default_fg,
             rows_data,
@@ -2530,7 +2541,6 @@ fn paint_terminal_frame(
 
         for span in &row.spans {
             let mut f = Font {
-                family: frame.font_family.clone(),
                 weight: if span.bold {
                     FontWeight::BOLD
                 } else {
@@ -2541,7 +2551,7 @@ fn paint_terminal_frame(
                 } else {
                     FontStyle::Normal
                 },
-                ..font(frame.font_family.clone())
+                ..frame.font.clone()
             };
             if span.bold {
                 f = f.bold();
@@ -2621,7 +2631,7 @@ fn paint_terminal_frame(
         let my = bounds.top() + frame.line_height * row as f32;
         let run = TextRun {
             len: marked.len(),
-            font: font(frame.font_family.clone()),
+            font: frame.font.clone(),
             color: frame.fg_color,
             background_color: Some(frame.bg_color),
             underline: Some(UnderlineStyle {

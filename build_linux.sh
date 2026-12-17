@@ -202,6 +202,11 @@ if [[ -f "LICENSES/GPL-3.0-or-later.txt" ]]; then
 	cp "LICENSES/GPL-3.0-or-later.txt" "${BUNDLE_DIR}/LICENSE"
 fi
 
+FONT_LICENSES=(OFL-1.1-Geist.txt OFL-1.1-GeistMono-NerdFont.txt NerdFonts-glyphs.txt)
+for license in "${FONT_LICENSES[@]}"; do
+	install -Dm644 "LICENSES/${license}" "${BUNDLE_DIR}/share/doc/${EXEC_NAME}/${license}"
+done
+
 cat > "${BUNDLE_DIR}/install.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -213,6 +218,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 install -Dm755 "${SCRIPT_DIR}/bin/velocitty" "${PREFIX}/bin/velocitty"
 install -Dm644 "${SCRIPT_DIR}/share/applications/velocitty.desktop" "${PREFIX}/share/applications/velocitty.desktop"
 install -Dm644 "${SCRIPT_DIR}/share/icons/hicolor/scalable/apps/velocitty.svg" "${PREFIX}/share/icons/hicolor/scalable/apps/velocitty.svg"
+
+for license in "${SCRIPT_DIR}"/share/doc/velocitty/*.txt; do
+	install -Dm644 "$license" "${PREFIX}/share/doc/velocitty/${license##*/}"
+done
 
 for size in 128 256; do
 	png="${SCRIPT_DIR}/share/icons/hicolor/${size}x${size}/apps/velocitty.png"
@@ -244,6 +253,7 @@ rm -f "${PREFIX}/share/applications/velocitty.desktop"
 rm -f "${PREFIX}/share/icons/hicolor/scalable/apps/velocitty.svg"
 rm -f "${PREFIX}/share/icons/hicolor/128x128/apps/velocitty.png"
 rm -f "${PREFIX}/share/icons/hicolor/256x256/apps/velocitty.png"
+rm -rf "${PREFIX}/share/doc/velocitty"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
 	update-desktop-database "${PREFIX}/share/applications" >/dev/null 2>&1 || true
@@ -343,6 +353,7 @@ gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
 
 %files -f files.list
 %license LICENSE
+%license share/doc/velocitty/*.txt
 EOF
 
 		echo "📦 Creating RPM package for ${RPM_ARCH}..."

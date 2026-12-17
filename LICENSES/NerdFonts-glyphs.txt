@@ -1,0 +1,22 @@
+data/fonts/GeistMonoNerdFontMono-Regular.otf
+Geist Mono patched by Nerd Fonts 3.5.1 (https://github.com/ryanoasis/nerd-fonts)
+Base font: SIL OFL 1.1, see OFL-1.1-GeistMono-NerdFont.txt
+
+Glyph sources, as listed in the Nerd Fonts license audit:
+
+Codicons                  CC BY 4.0     https://github.com/microsoft/vscode-codicons
+Devicons                  MIT           https://github.com/vorillaz/devicons
+Font Awesome              CC BY 4.0     https://github.com/FortAwesome/Font-Awesome
+Font Awesome Extension    MIT           https://github.com/AndreLZGava/font-awesome-extension
+Font Logos                Unlicense     https://github.com/Lukas-W/font-logos
+IEC Power Symbols         MIT           https://unicodepowersymbol.com
+Material Design Icons     Apache 2.0    https://github.com/Templarian/MaterialDesign
+Nerd Fonts original/Seti  MIT           https://github.com/jesseweed/seti-ui
+Octicons                  MIT           https://github.com/primer/octicons
+Pomicons                  SIL OFL 1.1   https://github.com/gabrielelana/pomicons
+Powerline Extra Symbols   MIT           https://github.com/ryanoasis/powerline-extra-symbols
+Powerline Symbols         Free License  https://github.com/powerline/powerline
+Weather Icons             SIL OFL 1.1   https://github.com/erikflowers/weather-icons
+
+CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
+Apache 2.0: https://www.apache.org/licenses/LICENSE-2.0

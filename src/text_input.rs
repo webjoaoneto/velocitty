@@ -5,8 +5,10 @@ use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Point, ShapedLine, SharedString, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
-    Window, canvas, div, fill, font, point, prelude::*, px,
+    Window, canvas, div, fill, point, prelude::*, px,
 };
+
+use crate::fonts::ui_font;
 
 pub struct TextInput {
     pub focus_handle: FocusHandle,
@@ -688,7 +690,7 @@ impl Render for TextInput {
                             if marked.start > 0 {
                                 runs.push(TextRun {
                                     len: marked.start,
-                                    font: font(".SystemUIFont"),
+                                    font: ui_font(),
                                     color: text_color,
                                     background_color: None,
                                     underline: None,
@@ -697,7 +699,7 @@ impl Render for TextInput {
                             }
                             runs.push(TextRun {
                                 len: marked.end - marked.start,
-                                font: font(".SystemUIFont"),
+                                font: ui_font(),
                                 color: text_color,
                                 background_color: None,
                                 underline: Some(UnderlineStyle {
@@ -710,7 +712,7 @@ impl Render for TextInput {
                             if marked.end < display_text.len() {
                                 runs.push(TextRun {
                                     len: display_text.len() - marked.end,
-                                    font: font(".SystemUIFont"),
+                                    font: ui_font(),
                                     color: text_color,
                                     background_color: None,
                                     underline: None,
@@ -720,7 +722,7 @@ impl Render for TextInput {
                         } else {
                             runs.push(TextRun {
                                 len: display_text.len(),
-                                font: font(".SystemUIFont"),
+                                font: ui_font(),
                                 color: text_color,
                                 background_color: None,
                                 underline: None,

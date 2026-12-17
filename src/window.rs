@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui::{
     AnyElement, Context, CursorStyle, Decorations, Entity, FocusHandle, Focusable, KeyDownEvent,
     MouseButton, ResizeEdge, SharedString, Subscription, Tiling, Window, WindowButton, anchored,
-    div, font, prelude::*, px, svg,
+    div, prelude::*, px, svg,
 };
 
 use crate::ai_contexts::{
@@ -2811,20 +2811,20 @@ impl TermWindow {
         let active_tab_idx =
             active_tab_id.and_then(|aid| self.tabs.iter().position(|t| t.read(cx).id == aid));
 
-        let action_btn = |id: &'static str, label: &'static str| {
+        let action_btn = |id: &'static str, icon: &'static str| {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
-                .px_2()
-                .py_0p5()
+                .w(px(22.0))
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .rounded_sm()
                 .cursor_pointer()
                 .bg(tf.opacity(0.08))
                 .hover(|s| s.bg(tf.opacity(0.18)))
-                .text_size(px(10.5))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(tf)
-                .child(label)
+                .child(svg().path(icon).size(px(12.0)).text_color(tf))
         };
 
         div()
@@ -3130,42 +3130,47 @@ impl TermWindow {
                     .items_center()
                     .gap_1()
                     .child(
-                        action_btn("canvas-new-shell-btn", "+").on_click(cx.listener(
+                        action_btn("canvas-new-shell-btn", "icons/plus.svg").on_click(cx.listener(
                             |this, _, window, cx| {
                                 this.new_clean_tab_in_context(None, window, cx);
                             },
                         )),
                     )
                     .when(has_active_visible, |d| {
-                        d.child(action_btn("canvas-split-v-btn", "⬒").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.split_active_pane(SplitAxis::Vertical, window, cx);
-                            },
-                        )))
-                        .child(action_btn("canvas-split-h-btn", "⬓").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.split_active_pane(SplitAxis::Horizontal, window, cx);
-                            },
-                        )))
+                        d.child(
+                            action_btn("canvas-split-v-btn", "icons/split-vertical.svg").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.split_active_pane(SplitAxis::Vertical, window, cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            action_btn("canvas-split-h-btn", "icons/split-horizontal.svg")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.split_active_pane(SplitAxis::Horizontal, window, cx);
+                                })),
+                        )
                         .when(!self.tty_only, |d| {
                             d.child(
-                                action_btn("canvas-detach-tty-btn", "↗").on_click(cx.listener(
-                                    move |this, _, window, cx| {
+                                action_btn("canvas-detach-tty-btn", "icons/detach.svg").on_click(
+                                    cx.listener(move |this, _, window, cx| {
                                         if let Some(idx) = active_tab_idx {
                                             this.detach_tab_to_tty_window(idx, window, cx);
                                         }
-                                    },
-                                )),
+                                    }),
+                                ),
                             )
                         })
                         .when(self.tty_only, |d| {
-                            d.child(action_btn("canvas-reattach-btn", "↙").on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    if let Some(idx) = active_tab_idx {
-                                        this.reattach_tab_to_main(idx, window, cx);
-                                    }
-                                },
-                            )))
+                            d.child(
+                                action_btn("canvas-reattach-btn", "icons/reattach.svg").on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        if let Some(idx) = active_tab_idx {
+                                            this.reattach_tab_to_main(idx, window, cx);
+                                        }
+                                    }),
+                                ),
+                            )
                         })
                     }),
             )
@@ -4045,7 +4050,7 @@ impl TermWindow {
         let fg = self.scheme.foreground.to_hsla();
         let border = fg.opacity(0.14);
         let wash = self.scheme.active_wash();
-        let mono = font(crate::config::default_monospace_family());
+        let mono = crate::fonts::terminal_font(crate::config::default_monospace_family());
         let done_col = self.scheme.custom_color(CustomColor::Green).0.to_hsla();
         let working_col = self.scheme.custom_color(CustomColor::Blue).0.to_hsla();
         let waiting_col = self.scheme.custom_color(CustomColor::Yellow).0.to_hsla();
@@ -4255,9 +4260,12 @@ impl TermWindow {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(10.0))
-                                            .text_color(card_fg)
-                                            .child("↗")
+                                            .child(
+                                                svg()
+                                                    .path("icons/detach.svg")
+                                                    .size(px(10.0))
+                                                    .text_color(card_fg),
+                                            )
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
                                                 this.detach_tab_to_tty_window(idx, window, cx);
@@ -6396,6 +6404,7 @@ struct DragTabPreview {
 impl Render for DragTabPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+            .font(crate::fonts::ui_font())
             .pl(self.pos.x - px(60.0))
             .pt(self.pos.y - px(14.0))
             .child(
@@ -6423,6 +6432,7 @@ struct DragCustomPreview {
 impl Render for DragCustomPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+            .font(crate::fonts::ui_font())
             .pl(self.pos.x - px(40.0))
             .pt(self.pos.y - px(12.0))
             .child(
@@ -6466,6 +6476,7 @@ impl Render for TermWindow {
 
         div()
             .id(("term-window", self.id))
+            .font(crate::fonts::ui_font())
             .size_full()
             .relative()
             .bg(bg)
