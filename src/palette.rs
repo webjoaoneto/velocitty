@@ -6,7 +6,7 @@ use gpui::{Hsla, Rgba, rgb};
 
 use crate::config::{ColorScheme, data_dir};
 
-pub const DEFAULT_PALETTE: &str = "Espresso";
+pub const DEFAULT_PALETTE: &str = "iTerm2";
 const LIGHT_TEXT: [u8; 3] = [0xff, 0xff, 0xff];
 const DARK_TEXT: [u8; 3] = [0x1e, 0x1e, 0x1e];
 const MIN_TEXT_CONTRAST: f64 = 4.5;
@@ -218,24 +218,46 @@ impl Palette {
 }
 
 const BUILTIN_PALETTES: &[(&str, &str)] = &[
-    ("01-Amber", include_str!("../data/palettes/01-Amber.palette")),
+    (
+        "01-Amber",
+        include_str!("../data/palettes/01-Amber.palette"),
+    ),
     ("01-Cyan", include_str!("../data/palettes/01-Cyan.palette")),
-    ("01-Green", include_str!("../data/palettes/01-Green.palette")),
+    (
+        "01-Green",
+        include_str!("../data/palettes/01-Green.palette"),
+    ),
     ("01-Red", include_str!("../data/palettes/01-Red.palette")),
-    ("01-White", include_str!("../data/palettes/01-White.palette")),
-    ("01-Yellow", include_str!("../data/palettes/01-Yellow.palette")),
-    ("Afterglow", include_str!("../data/palettes/Afterglow.palette")),
+    (
+        "01-White",
+        include_str!("../data/palettes/01-White.palette"),
+    ),
+    (
+        "01-Yellow",
+        include_str!("../data/palettes/01-Yellow.palette"),
+    ),
+    (
+        "Afterglow",
+        include_str!("../data/palettes/Afterglow.palette"),
+    ),
     (
         "Catppuccin Mocha",
         include_str!("../data/palettes/Catppuccin Mocha.palette"),
     ),
     ("Elio", include_str!("../data/palettes/Elio.palette")),
-    ("Espresso", include_str!("../data/palettes/Espresso.palette")),
+    (
+        "Espresso",
+        include_str!("../data/palettes/Espresso.palette"),
+    ),
+    ("iTerm2", include_str!("../data/palettes/iTerm2.palette")),
     ("Mint", include_str!("../data/palettes/Mint.palette")),
     ("Monokai", include_str!("../data/palettes/Monokai.palette")),
     ("Morada", include_str!("../data/palettes/Morada.palette")),
     ("nord", include_str!("../data/palettes/nord.palette")),
-    ("solarized", include_str!("../data/palettes/solarized.palette")),
+    (
+        "solarized",
+        include_str!("../data/palettes/solarized.palette"),
+    ),
 ];
 
 pub fn palette_dirs() -> Vec<PathBuf> {
@@ -422,7 +444,10 @@ mod tests {
     fn all_builtin_palettes_parse_cleanly() {
         let palettes = load_all_palettes();
         assert!(palettes.len() >= BUILTIN_PALETTES.len());
-        let mint = palettes.iter().find(|p| p.id == "Mint").expect("Mint missing");
+        let mint = palettes
+            .iter()
+            .find(|p| p.id == "Mint")
+            .expect("Mint missing");
         assert!(!mint.light.is_dark);
         assert!(mint.dark.is_dark);
         let espresso = palettes
@@ -431,6 +456,14 @@ mod tests {
             .expect("Espresso missing");
         assert_eq!(espresso.display_name, "Espresso");
         assert!(espresso.dark.is_dark);
+        let iterm2 = palettes
+            .iter()
+            .find(|p| p.id == "iTerm2")
+            .expect("iTerm2 missing");
+        assert_eq!(iterm2.display_name, "iTerm2");
+        assert!(iterm2.dark.is_dark);
+        assert!(!iterm2.light.is_dark);
+        assert_eq!(iterm2.dark.background, RgbColor::new(0x15, 0x19, 0x1f));
     }
 
     #[test]

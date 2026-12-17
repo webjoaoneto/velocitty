@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fedora-check:
+    name: Fedora 41 (Clippy & Tests)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:41
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Fedora system dependencies
+        run: |
+          dnf install -y \
+            gcc gcc-c++ clang pkgconf-pkg-config rpm-build desktop-file-utils librsvg2-tools \
+            curl git make libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel wayland-devel \
+            libX11-devel freetype-devel fontconfig-devel openssl-devel vulkan-loader-devel \
+            procps-ng findutils
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component clippy,rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: fedora41-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            fedora41-
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets
+
+      - name: Run Test Suite
+        run: cargo test
+
+  macos-check:
+    name: macOS (Tests)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: macos-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            macos-
+
+      - name: Run Test Suite
+        run: cargo test

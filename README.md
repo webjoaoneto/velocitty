@@ -1,152 +1,144 @@
-# Terminal Velocitty (Rust + GPUI Fork) 🖥️🦀⚡
+# Velocitty — Terminal & AI Context Manager
 
-> **Note:** This repository ([github.com/carlosxfelipe/velocitty](https://github.com/carlosxfelipe/velocitty)) is a **fork rewritten from scratch in Rust** using **[GPUI](https://gpui.rs)** (`gpui.rs`), `alacritty_terminal`, and `portable-pty`, based on [Linux Mint's Velocitty](https://github.com/xapp-project/velocitty) (originally written in Python + GTK4/Libadwaita/VTE).
+[![CI](https://github.com/webjoaoneto/velocitty/actions/workflows/ci.yml/badge.svg)](https://github.com/webjoaoneto/velocitty/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/webjoaoneto/velocitty?display_name=tag)](https://github.com/webjoaoneto/velocitty/releases/latest)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSES/GPL-3.0-or-later.txt)
 
-Runs natively on **macOS** (Metal — primary target), **Linux** (Wayland / X11), and **Windows** (Direct3D / ConPTY).
+A GPU-accelerated terminal emulator and **AI Context / Agent Session Manager** written in Rust using **[GPUI](https://gpui.rs)**, **`alacritty_terminal`**, and **`portable-pty`**.
+
+Runs natively on **Fedora / Linux** (Wayland & X11 via Vulkan), **macOS** (Metal), and **Windows**.
+
+> Forked from [carlosxfelipe/velocitty](https://github.com/carlosxfelipe/velocitty) (itself inspired by [Linux Mint's Velocitty](https://github.com/xapp-project/velocitty)) and extended into a keyboard-first host for AI coding agents (`agy`, `claude`, `copilot`, and `opencode`), multi-hub workspaces, foldered skills, and resizable split canvases.
+
+---
 
 ## Screenshots
 
-### macOS
+### AI Contexts Sidebar, Foldered Skills & Active Workspace
 
 <p align="center">
-  <img src="preview/dark.png" alt="Velocitty Dark Theme (macOS)" width="49%">
-  <img src="preview/overview.png" alt="Velocitty Tab Overview Light (macOS)" width="49%">
-</p>
-<p align="center">
-  <img src="preview/blue.png" alt="Velocitty Blue Palette (macOS)" width="49%">
-  <img src="preview/green.png" alt="Velocitty Green Palette (macOS)" width="49%">
+  <img src="preview/workspace-dark.png" alt="Velocitty AI Contexts Sidebar & Foldered Skills" width="90%">
 </p>
 
-### Linux
+### Resizable Split Panes & Drag-Tab-to-Split Canvas
 
 <p align="center">
-  <img src="preview/linux-light.png" alt="Velocitty on Linux Mint (Light)" width="49%">
-  <img src="preview/linux-dark.png" alt="Velocitty on Linux Mint (Dark)" width="49%">
+  <img src="preview/split-panes.png" alt="Velocitty Vertical and Horizontal Split Panes" width="49%">
+  <img src="preview/skill-launcher.png" alt="Velocitty Skill Launcher Modal" width="49%">
 </p>
 
-## Philosophy
-
-- **Intuitive** — clean, distraction-free terminal surface with just the chrome you need
-- **Just enough configuration to feel at home** — palettes, fonts, cursor, scrolling, and shell behavior
-- **Simple and easy to use**
-- **Built around organizing your tabs** — name, color, assign startup commands, and restore important tabs effortlessly
-
-## Features
-
-- **GPU-Accelerated Rendering**: Powered by GPUI (`gpui` + `gpui_platform`), `alacritty_terminal`, and `portable-pty`
-- **15 Built-in Palettes** (`.palette` INI format with Light / Dark / System variants & WCAG AA contrast):
-  - `Espresso`, `Mint`, `Nord`, `Solarized`, `Catppuccin Mocha`, `Monokai`, `Afterglow`, `Morada`, `Elio`, and `01-*` themes
-  - Custom `.palette` files supported from your user data directory (`velocitty/palettes/`)
-- **Tab Organization & Restoration (`F2` / `F3`)**:
-  - Press `F2` (or right-click a tab) to give a tab a custom name, color swatch, startup command, or mark it as a **Startup Tab**
-  - Press `F3` to view, reorder, remove, and reopen saved Custom Tabs (`tabs.json`)
-- **Tab Overview (`F4`)**: Live grid preview of all open tabs
-- **Session & Activity Highlighting**:
-  - Tints the tab and headerbar during **SSH/remote** sessions and **root/admin** sessions
-  - Subtle wash over active tabs while a command is running
-  - Visual bell flash & background tab attention indicator
-- **Terminal Extras**:
-  - Regex / case-sensitive / whole-word / wrap-around **Find** bar (`Cmd+F` on macOS, `Ctrl+Shift+F` on Linux/Windows)
-  - **Copy Last Output** from the context menu
-  - Clickable links (`Cmd+Click` on macOS, `Ctrl+Click` on Linux/Windows) for OSC 8 hyperlinks and URLs
-  - Drag-and-drop files/folders onto the terminal (quotes paths automatically and prepends `cd ` for a folder on an empty prompt)
-  - Resize & zoom HUD indicator
-- **Internationalization (`po/*.po`)**:
-  - Embeds all 46 upstream translation files from `po/` and automatically detects the system locale
-
-### Themes & Palettes
+### Hub-Grouped Tab Overview & Built-in Palettes
 
 <p align="center">
-  <img src="preview/preferences.png" alt="Velocitty Preferences — Appearance & Palettes" width="75%">
+  <img src="preview/tab-overview.png" alt="Velocitty Hub-Grouped Tab Overview" width="49%">
+  <img src="preview/preferences.png" alt="Velocitty Preferences — Appearance & Palettes" width="49%">
 </p>
+
+---
 
 ## Installation
 
-### macOS (Homebrew)
+### Fedora Linux (Recommended — Native `.rpm`)
+
+Install the latest release directly with `dnf`:
 
 ```bash
-brew install carlosxfelipe/tap/velocitty
+# x86_64
+sudo dnf install -y https://github.com/webjoaoneto/velocitty/releases/latest/download/velocitty-x86_64.rpm
+
+# aarch64 (ARM64)
+sudo dnf install -y https://github.com/webjoaoneto/velocitty/releases/latest/download/velocitty-aarch64.rpm
 ```
 
-Or download the `.dmg` directly from [GitHub Releases](https://github.com/carlosxfelipe/velocitty/releases).
-
-## Building and Running with Rust
-
-### Prerequisites
-
-- **Rust toolchain** (`rustup` / `cargo`, Rust edition 2024 — tested with `rustc 1.100+`, minimum `1.85+`)
-- **macOS**: Xcode Command Line Tools (`xcode-select --install`)
-- **Linux**: `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxcb1-dev`, `libwayland-dev` / `libx11-dev`, `libfreetype-dev`, `libfontconfig-dev`, `libssl-dev`, Vulkan/Mesa drivers
-- **Windows**: Visual Studio MSVC Build Tools
-
-### Clone
+Or use the one-line installer (auto-detects `x86_64` / `aarch64` and `dnf`):
 
 ```bash
-git clone https://github.com/carlosxfelipe/velocitty.git
+curl -fsSL https://raw.githubusercontent.com/webjoaoneto/velocitty/main/scripts/install-linux.sh | bash
+```
+
+### Rootless Linux Install (Any Distro — `~/.local`, No `sudo`)
+
+Installs the binary, `.desktop` launcher, and icons into `~/.local`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/webjoaoneto/velocitty/main/scripts/install-linux.sh | bash -s -- --tar
+```
+
+### Debian / Ubuntu
+
+Download `velocitty_<version>_amd64.deb` from [GitHub Releases](https://github.com/webjoaoneto/velocitty/releases/latest) and install:
+
+```bash
+sudo apt install ./velocitty_*_amd64.deb
+```
+
+---
+
+## Key Features
+
+- **Agent-Deck Sidebar (`Cmd+B` / `Ctrl+Shift+B`)**:
+  - Automatically discovers multi-repo **Hubs** (`*-Hub` directories or folders with `AGENTS.md` / `CLAUDE.md` / `CONTEXT.md`) under `~/Projects/Workspace`, `~/Projects/Personal`, or custom roots via `Roots` / `--contexts-root`.
+  - Shows active tabs nested directly under each Hub with live status dots, split count badges, pin stars, inline rename/color, and one-click clean shell (`>_`) or AI session (`+`).
+  - **Resizable layout**: drag the vertical handle to resize the sidebar (`200px`–`520px`) and the horizontal handle to resize the `SKILLS` panel (`110px`–`460px`).
+  - **Right-click context menus** on Hubs, sessions, and skills for custom colors, ordering, pin/unpin, rename, split, detach/reattach, and revealing folders.
+- **Live Agent Activity & AI-Inferred Tab Titles**:
+  - Tracks `Working`, `Waiting`, `Done`, and `Idle` states with iTerm2-style visual cues and hook integration for `claude`, `agy`, and `copilot`.
+  - Automatically adopts concise topic titles emitted by agents while keeping manual renames pinned.
+- **Foldered Skills & Quick Launcher (`F6` / `Cmd+Shift+S` / `Ctrl+Shift+S`)**:
+  - Discovers `SKILL.md` skills organized into collapsible folders by scope (**Project / Hub** > **Shared-Hub** > **Global** `~/.agents/skills`, `~/.claude/skills`).
+  - Switch between **`agy`**, **`claude`**, and **`copilot`** (`opencode` supported via CLI/config).
+  - Supports **`No Gatilho`** mode (opens the agent and stages the skill prompt as an editable bracketed-paste draft) or **`Immediate`** mode (`▶` / `Shift+Enter`).
+- **Canvas Tabs, Resizable Splits & Detach / Reattach**:
+  - **Vertical & horizontal splits** (`Cmd+D` / `Cmd+Shift+D` on macOS, `Ctrl+Shift+D` / `Ctrl+Shift+E` on Linux) with **draggable split dividers** (double-click to reset `50/50`) and **2D directional pane focus** (`Cmd+Alt+Arrows` / `Ctrl+Alt+Arrows`).
+  - **Drag-tab-to-split**: drag any tab onto the left, right, top, or bottom drop zone of the terminal canvas to open a companion pane or split against an existing tab.
+  - **Detach to TTY-only window (`↗`) & Reattach (`↙`)**: pop any tab out to a distraction-free terminal window, then click `↙` (or press `Cmd+Alt+R` / `Ctrl+Alt+R`) to return it to the main window.
+  - **Hub-grouped Overview (`F4`)**: bird's-eye grid grouped by Hub/Project.
+- **Full TUI & Terminal Support**:
+  - Complete mouse reporting (`?1000h`, `?1002h`, `?1003h`, `?1005h`, `?1006h` SGR/UTF-8/Normal press, drag, motion, wheel, modifiers), `Option+Click` prompt cursor positioning, and `?1004h` focus reporting for TUIs like `claude`, `agy`, `vim`, and `tmux`.
+  - Clickable URLs, OSC 8 hyperlinks, and local `file://` / existing file paths (`Cmd+Click` / `Ctrl+Click`).
+  - 15+ built-in color palettes, find bar with regex/case/whole-word options, and 46 UI translations (`po/*.po`).
+
+---
+
+## Building from Source
+
+### Prerequisites (Fedora)
+
+```bash
+sudo dnf install -y \
+  gcc gcc-c++ clang pkgconf-pkg-config rpm-build desktop-file-utils librsvg2-tools \
+  libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel wayland-devel \
+  libX11-devel freetype-devel fontconfig-devel openssl-devel vulkan-loader-devel
+```
+
+Install Rust (`1.85+`, Edition 2024):
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+### Build & Package
+
+```bash
+git clone https://github.com/webjoaoneto/velocitty.git
 cd velocitty
-```
 
-### Cargo Commands
-
-```bash
-# Type-check the project
-cargo check
-
-# Run unit and PTY integration tests
+# Run unit & E2E tests
 cargo test
 
-# Run in debug mode
-cargo run
-
-# Run in release mode (recommended for daily use)
+# Run in release mode
 cargo run --release
 
-# Build an optimized release binary (target/release/velocitty)
-cargo build --release
+# Build Fedora .rpm + portable .tar.gz in dist/
+./build_linux.sh --no-deb
 
-# Install locally into ~/.cargo/bin/velocitty
-cargo install --path .
-```
-
-### Packaging (macOS)
-
-Build a standalone `Velocitty.app` bundle and `.dmg` disk image (with generated `app.icns` from `data/velocitty.svg` and ad-hoc `codesign`):
-
-```bash
+# Build macOS Velocitty.app bundle (+ .dmg unless --no-dmg)
 ./build_mac.sh
 ```
 
-Optional flags:
+---
 
-```bash
-./build_mac.sh --no-dmg       # Only build Velocitty.app
-./build_mac.sh --universal    # Build universal binary (arm64 + x86_64)
-```
-
-### Packaging (Linux)
-
-Build a portable `.tar.gz` bundle (with `install.sh`, `.desktop` entry, and icon) and a `.deb` package in `dist/`:
-
-```bash
-./build_linux.sh
-```
-
-Optional flags:
-
-```bash
-./build_linux.sh --no-deb     # Skip .deb package creation
-./build_linux.sh --no-tar     # Skip .tar.gz archive creation
-./build_linux.sh --install    # Install locally into ~/.local
-```
-
-### CLI Options
-
-Pass options directly to the compiled binary or via `cargo run -- ...`:
-
-```bash
-cargo run --release -- --working-directory ~/Projects --title "Dev"
-cargo run --release -- -e htop
-```
+## CLI Options
 
 ```text
 velocitty [OPTIONS] [-- COMMAND...]
@@ -155,26 +147,38 @@ velocitty [OPTIONS] [-- COMMAND...]
   -e, --command COMMAND         Run COMMAND instead of the shell
       --new-window              Open a new window
       --tab                     Open in a tab
+      --contexts-root DIR       Scan DIR as a Context Root for this session (repeatable)
+      --context NAME_OR_ID      Focus and open the matching AI Context on startup
+      --agent PROFILE           Initial agent profile (agy | claude | copilot | opencode)
 ```
+
+---
 
 ## Keyboard Shortcuts
 
-| Action                   | macOS                       | Linux / Windows                 |
-| ------------------------ | --------------------------- | ------------------------------- |
-| New Tab                  | `Cmd+T`                     | `Ctrl+Shift+T`                  |
-| New Window               | `Cmd+N`                     | `Ctrl+Shift+N`                  |
-| Close Tab                | `Cmd+W`                     | `Ctrl+Shift+W`                  |
-| Customize Tab            | `F2`                        | `F2`                            |
-| View Custom Tabs         | `F3`                        | `F3`                            |
-| View All Tabs (Overview) | `F4`                        | `F4`                            |
-| Main Menu                | `F10`                       | `F10`                           |
-| Full Screen              | `Ctrl+Cmd+F` / `F11`        | `F11`                           |
-| Preferences              | `Cmd+,`                     | `Ctrl+,`                        |
-| Keyboard Shortcuts       | `Cmd+/`                     | `Ctrl+Shift+?`                  |
-| Copy / Paste             | `Cmd+C` / `Cmd+V`           | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
-| Find                     | `Cmd+F`                     | `Ctrl+Shift+F`                  |
-| Zoom In / Out / Reset    | `Cmd++` / `Cmd+-` / `Cmd+0` | `Ctrl++` / `Ctrl+-` / `Ctrl+0`  |
+| Action | macOS | Linux / Windows |
+| --- | --- | --- |
+| New Tab | `Cmd+T` | `Ctrl+Shift+T` |
+| New Window | `Cmd+N` | `Ctrl+Shift+N` |
+| Close Pane / Tab | `Cmd+W` | `Ctrl+Shift+W` |
+| Split Vertically / Horizontally | `Cmd+D` / `Cmd+Shift+D` | `Ctrl+Shift+D` / `Ctrl+Shift+E` |
+| Focus Pane (Up/Down/Left/Right) | `Cmd+Alt+Arrows` | `Ctrl+Alt+Arrows` |
+| Detach Tab to TTY Window | `Cmd+Alt+N` | `Ctrl+Alt+N` |
+| Reattach Tab to Main Window | `Cmd+Alt+R` | `Ctrl+Alt+R` |
+| Toggle AI Contexts Sidebar | `Cmd+B` | `Ctrl+Shift+B` |
+| Focus Context & Skill Search | `Cmd+K` / `F5` | `Ctrl+Shift+K` / `F5` |
+| Open Skill Launcher | `Cmd+Shift+S` / `F6` | `Ctrl+Shift+S` / `F6` |
+| Hub-Grouped Tab Overview | `F4` | `F4` |
+| Customize Tab | `F2` | `F2` |
+| Saved Custom Tabs | `F3` | `F3` |
+| Find | `Cmd+F` | `Ctrl+Shift+F` |
+| Copy / Paste | `Cmd+C` / `Cmd+V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` |
+| Zoom In / Out / Reset | `Cmd++` / `Cmd+-` / `Cmd+0` | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
+| Preferences | `Cmd+,` | `Ctrl+,` |
+| Keyboard Shortcuts | `Cmd+/` | `Ctrl+Shift+?` |
+
+---
 
 ## License
 
-Code: GPL-3.0-or-later (see [LICENSES/](LICENSES/)).
+Licensed under **GPL-3.0-or-later** — see [LICENSES/](LICENSES/).

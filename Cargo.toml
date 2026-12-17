@@ -1,10 +1,10 @@
 [package]
 name = "velocitty"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
-description = "Fast, intuitive terminal emulator in Rust & GPUI inspired by Linux Mint's Velocitty"
+description = "GPU-accelerated terminal emulator and AI Context / Agent Session Manager in Rust & GPUI"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/carlosxfelipe/velocitty"
+repository = "https://github.com/webjoaoneto/velocitty"
 
 [dependencies]
 alacritty_terminal = "0.26.0"
@@ -30,3 +30,6 @@ gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }

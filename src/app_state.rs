@@ -1,12 +1,17 @@
+use std::path::PathBuf;
+
 use gpui::{
-    App, Bounds, Global, KeyBinding, WeakEntity, WindowAppearance, WindowBounds, WindowKind,
-    WindowOptions, actions, prelude::*, px, size,
+    App, Bounds, Entity, Global, KeyBinding, WeakEntity, WindowAppearance, WindowBounds,
+    WindowKind, WindowOptions, actions, prelude::*, px, size,
 };
 
+use crate::ai_contexts::{AgentProfile, ContextConfig, ContextRoot, resolve_effective_roots};
 use crate::config::Settings;
 use crate::custom_tabs::CustomTabsStore;
 use crate::i18n::tr;
 use crate::palette::{Palette, PaletteScheme, load_all_palettes, resolve_palette};
+use crate::split_pane::TabSplitState;
+use crate::terminal_view::TermTab;
 use crate::window::TermWindow;
 
 actions!(
@@ -15,9 +20,22 @@ actions!(
         NewTab,
         NewWindow,
         CloseTab,
+        SplitVertical,
+        SplitHorizontal,
+        FocusPaneUp,
+        FocusPaneDown,
+        FocusPaneLeft,
+        FocusPaneRight,
+        FocusNextPane,
+        FocusPrevPane,
+        DetachTabToWindow,
+        ReattachTabToMainWindow,
         CustomizeTab,
         ToggleCustomTabs,
         ToggleOverview,
+        ToggleContextSidebar,
+        FocusContextSearch,
+        OpenSkillLauncher,
         ToggleMainMenu,
         ToggleFullscreen,
         OpenPreferences,
@@ -62,6 +80,11 @@ pub struct AppState {
     pub settings: Settings,
     pub palettes: Vec<Palette>,
     pub custom_tabs: CustomTabsStore,
+    pub ai_context_config: ContextConfig,
+    pub cli_contexts_roots: Vec<PathBuf>,
+    pub cli_context_query: Option<String>,
+    pub cli_agent_override: Option<AgentProfile>,
+    pub cli_warnings: Vec<String>,
     pub windows: Vec<WeakEntity<TermWindow>>,
     pub preferences_window: Option<gpui::WindowHandle<crate::preferences::PreferencesWindow>>,
     pub shortcuts_window: Option<gpui::WindowHandle<crate::dialogs::ShortcutsWindow>>,
@@ -79,6 +102,11 @@ impl AppState {
             settings: Settings::load(),
             palettes: load_all_palettes(),
             custom_tabs: CustomTabsStore::load(),
+            ai_context_config: ContextConfig::load(),
+            cli_contexts_roots: Vec::new(),
+            cli_context_query: None,
+            cli_agent_override: None,
+            cli_warnings: Vec::new(),
             windows: Vec::new(),
             preferences_window: None,
             shortcuts_window: None,
@@ -87,6 +115,15 @@ impl AppState {
             next_window_id: 1,
             launched: false,
         }
+    }
+
+    pub fn effective_ai_roots(&self) -> (Vec<ContextRoot>, Vec<String>) {
+        resolve_effective_roots(&self.ai_context_config, &self.cli_contexts_roots)
+    }
+
+    pub fn effective_agent_profile(&self) -> AgentProfile {
+        self.cli_agent_override
+            .unwrap_or(self.ai_context_config.selected_agent_profile)
     }
 
     pub fn alloc_tab_id(&mut self) -> u64 {
@@ -176,6 +213,21 @@ pub fn notify_all_windows_custom_tabs(cx: &mut App) {
         for weak in weak_windows {
             let _ = weak.update(cx, |win, cx| {
                 win.on_custom_tabs_updated(cx);
+            });
+        }
+    });
+}
+
+pub fn notify_all_windows_ai_contexts(cx: &mut App) {
+    cx.defer(|cx| {
+        let weak_windows = {
+            let state = cx.global_mut::<AppState>();
+            state.prune_windows();
+            state.windows.clone()
+        };
+        for weak in weak_windows {
+            let _ = weak.update(cx, |win, cx| {
+                win.on_ai_contexts_updated(cx);
             });
         }
     });
@@ -310,7 +362,23 @@ pub fn open_about_window(cx: &mut App) {
 }
 
 pub fn term_window_options(cols: u16, rows: u16, cx: &mut App) -> WindowOptions {
-    let approx_w = (cols as f32 * 8.4 + 28.0).clamp(520.0, 1400.0);
+    let include_sidebar = cx.global::<AppState>().ai_context_config.sidebar_open;
+    term_window_options_for(cols, rows, include_sidebar, cx)
+}
+
+pub fn term_window_options_for(
+    cols: u16,
+    rows: u16,
+    include_sidebar: bool,
+    cx: &mut App,
+) -> WindowOptions {
+    let extra_w = if include_sidebar {
+        cx.global::<AppState>().ai_context_config.sidebar_width
+    } else {
+        0.0
+    };
+    let min_w = if extra_w > 0.0 { 760.0 } else { 520.0 };
+    let approx_w = (cols as f32 * 8.4 + 28.0 + extra_w).clamp(min_w, 1520.0);
     let approx_h = (rows as f32 * 18.0 + 82.0).clamp(360.0, 960.0);
     let bounds = Bounds::centered(None, size(px(approx_w), px(approx_h)), cx);
 
@@ -334,6 +402,85 @@ pub fn spawn_new_window(
     title: Option<String>,
     cx: &mut App,
 ) {
+    let (cols, rows, win_id, tty_only) = {
+        let state = cx.global_mut::<AppState>();
+        state.prune_windows();
+        let has_main = !state.windows.is_empty();
+        (
+            state.settings.default_columns,
+            state.settings.default_rows,
+            state.alloc_window_id(),
+            has_main,
+        )
+    };
+    let options = if tty_only {
+        term_window_options_for(cols, rows, false, cx)
+    } else {
+        term_window_options(cols, rows, cx)
+    };
+
+    cx.open_window(options, move |window, cx| {
+        let entity = cx.new(|cx| {
+            let mut win = if tty_only {
+                TermWindow::new_tty_only(win_id, window, cx)
+            } else {
+                TermWindow::new(win_id, window, cx)
+            };
+            win.open_initial_tab(command, cwd, title, window, cx);
+            win
+        });
+        cx.global_mut::<AppState>().windows.push(entity.downgrade());
+        entity
+    })
+    .detach_and_log_err(cx);
+}
+
+pub fn spawn_detached_tty_window(
+    tab: Entity<TermTab>,
+    split_state: Option<TabSplitState<Entity<TermTab>>>,
+    cx: &mut App,
+) {
+    let (cols, rows, win_id) = {
+        let state = cx.global_mut::<AppState>();
+        (
+            state.settings.default_columns,
+            state.settings.default_rows,
+            state.alloc_window_id(),
+        )
+    };
+    let options = term_window_options_for(cols, rows, false, cx);
+
+    cx.open_window(options, move |window, cx| {
+        let entity = cx.new(|cx| {
+            let mut win = TermWindow::new_tty_only(win_id, window, cx);
+            win.attach_detached_tab(tab, split_state, window, cx);
+            win
+        });
+        cx.global_mut::<AppState>().windows.push(entity.downgrade());
+        entity
+    })
+    .detach_and_log_err(cx);
+}
+
+pub fn reattach_tab_to_main_window(
+    primary: Entity<TermTab>,
+    split_state: Option<TabSplitState<Entity<TermTab>>>,
+    cx: &mut App,
+) {
+    let main_handle = cx.windows().into_iter().find_map(|h| {
+        let wh = h.downcast::<TermWindow>()?;
+        let is_main = wh.read(cx).ok().is_some_and(|w| !w.tty_only);
+        is_main.then_some(wh)
+    });
+    if let Some(main_wh) = main_handle {
+        let _ = main_wh.update(cx, |win, window, cx| {
+            win.attach_detached_tab(primary, split_state, window, cx);
+            activate_and_deminiaturize(window);
+        });
+        cx.activate(true);
+        return;
+    }
+
     let (cols, rows, win_id) = {
         let state = cx.global_mut::<AppState>();
         (
@@ -343,22 +490,17 @@ pub fn spawn_new_window(
         )
     };
     let options = term_window_options(cols, rows, cx);
-
-    cx.open_window(
-        options,
-        move |window, cx| {
-            let entity = cx.new(|cx| {
-                let mut win = TermWindow::new(win_id, window, cx);
-                win.open_initial_tab(command, cwd, title, window, cx);
-                win
-            });
-            cx.global_mut::<AppState>()
-                .windows
-                .push(entity.downgrade());
-            entity
-        },
-    )
+    cx.open_window(options, move |window, cx| {
+        let entity = cx.new(|cx| {
+            let mut win = TermWindow::new(win_id, window, cx);
+            win.attach_detached_tab(primary, split_state, window, cx);
+            win
+        });
+        cx.global_mut::<AppState>().windows.push(entity.downgrade());
+        entity
+    })
     .detach_and_log_err(cx);
+    cx.activate(true);
 }
 
 pub fn register_keybindings(cx: &mut App) {
@@ -367,6 +509,16 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-t", NewTab, None),
         KeyBinding::new("cmd-n", NewWindow, None),
         KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("cmd-d", SplitVertical, None),
+        KeyBinding::new("cmd-shift-d", SplitHorizontal, None),
+        KeyBinding::new("cmd-alt-up", FocusPaneUp, None),
+        KeyBinding::new("cmd-alt-down", FocusPaneDown, None),
+        KeyBinding::new("cmd-alt-left", FocusPaneLeft, None),
+        KeyBinding::new("cmd-alt-right", FocusPaneRight, None),
+        KeyBinding::new("cmd-]", FocusNextPane, None),
+        KeyBinding::new("cmd-[", FocusPrevPane, None),
+        KeyBinding::new("cmd-alt-n", DetachTabToWindow, None),
+        KeyBinding::new("cmd-alt-r", ReattachTabToMainWindow, None),
         KeyBinding::new("cmd-q", QuitApp, None),
         KeyBinding::new("cmd-,", OpenPreferences, None),
         KeyBinding::new("cmd-c", CopyAction, None),
@@ -384,6 +536,11 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("f2", CustomizeTab, None),
         KeyBinding::new("f3", ToggleCustomTabs, None),
         KeyBinding::new("f4", ToggleOverview, None),
+        KeyBinding::new("f5", FocusContextSearch, None),
+        KeyBinding::new("f6", OpenSkillLauncher, None),
+        KeyBinding::new("cmd-b", ToggleContextSidebar, None),
+        KeyBinding::new("cmd-k", FocusContextSearch, None),
+        KeyBinding::new("cmd-shift-s", OpenSkillLauncher, None),
         KeyBinding::new("f10", ToggleMainMenu, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
@@ -420,6 +577,16 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-shift-t", NewTab, None),
         KeyBinding::new("ctrl-shift-n", NewWindow, None),
         KeyBinding::new("ctrl-shift-w", CloseTab, None),
+        KeyBinding::new("ctrl-shift-d", SplitVertical, None),
+        KeyBinding::new("ctrl-shift-e", SplitHorizontal, None),
+        KeyBinding::new("ctrl-alt-up", FocusPaneUp, None),
+        KeyBinding::new("ctrl-alt-down", FocusPaneDown, None),
+        KeyBinding::new("ctrl-alt-left", FocusPaneLeft, None),
+        KeyBinding::new("ctrl-alt-right", FocusPaneRight, None),
+        KeyBinding::new("ctrl-alt-]", FocusNextPane, None),
+        KeyBinding::new("ctrl-alt-[", FocusPrevPane, None),
+        KeyBinding::new("ctrl-alt-n", DetachTabToWindow, None),
+        KeyBinding::new("ctrl-alt-r", ReattachTabToMainWindow, None),
         KeyBinding::new("ctrl-shift-q", QuitApp, None),
         KeyBinding::new("ctrl-,", OpenPreferences, None),
         KeyBinding::new("ctrl-shift-c", CopyAction, None),
@@ -435,6 +602,11 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("f2", CustomizeTab, None),
         KeyBinding::new("f3", ToggleCustomTabs, None),
         KeyBinding::new("f4", ToggleOverview, None),
+        KeyBinding::new("f5", FocusContextSearch, None),
+        KeyBinding::new("f6", OpenSkillLauncher, None),
+        KeyBinding::new("ctrl-shift-b", ToggleContextSidebar, None),
+        KeyBinding::new("ctrl-shift-k", FocusContextSearch, None),
+        KeyBinding::new("ctrl-shift-s", OpenSkillLauncher, None),
         KeyBinding::new("f10", ToggleMainMenu, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),

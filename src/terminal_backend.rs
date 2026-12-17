@@ -105,6 +105,7 @@ impl TerminalBackend {
         scheme: &PaletteScheme,
         command: Option<&[String]>,
         cwd: Option<&str>,
+        extra_env: &[(&str, &str)],
     ) -> Result<Self, String> {
         let cols = settings.default_columns;
         let rows = settings.default_rows;
@@ -132,6 +133,9 @@ impl TerminalBackend {
         cmd.env("PROMPT_DIRTRIM", settings.prompt_folders.to_string());
         #[cfg(target_os = "macos")]
         cmd.env("TERM_PROGRAM", "Velocitty");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
 
         let child = pair
             .slave
@@ -277,7 +281,11 @@ impl TerminalBackend {
         let top = term.topmost_line();
         let bottom = term.bottommost_line();
         let last_col = term.last_column();
-        let mut sel = Selection::new(SelectionType::Simple, Point::new(top, Column(0)), Side::Left);
+        let mut sel = Selection::new(
+            SelectionType::Simple,
+            Point::new(top, Column(0)),
+            Side::Left,
+        );
         sel.update(Point::new(bottom, last_col), Side::Right);
         term.selection = Some(sel);
     }
@@ -480,7 +488,7 @@ mod tests {
 
         let palettes = crate::palette::load_all_palettes();
         let mint = palettes.iter().find(|p| p.id == "Mint").unwrap();
-        let backend = TerminalBackend::spawn(&settings, &mint.dark, Some(&cmd), None)
+        let backend = TerminalBackend::spawn(&settings, &mint.dark, Some(&cmd), None, &[])
             .expect("PTY spawn should succeed");
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -505,13 +513,16 @@ mod tests {
         let palettes = crate::palette::load_all_palettes();
         let mint = palettes.iter().find(|p| p.id == "Mint").unwrap();
 
-        for (scheme, expected) in [(&mint.light, "COLORFGBG=0;15"), (&mint.dark, "COLORFGBG=15;0")] {
+        for (scheme, expected) in [
+            (&mint.light, "COLORFGBG=0;15"),
+            (&mint.dark, "COLORFGBG=15;0"),
+        ] {
             let cmd = vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
                 "printf 'COLORFGBG=%s\\n' \"$COLORFGBG\"".to_string(),
             ];
-            let backend = TerminalBackend::spawn(&settings, scheme, Some(&cmd), None)
+            let backend = TerminalBackend::spawn(&settings, scheme, Some(&cmd), None, &[])
                 .expect("PTY spawn should succeed");
 
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -629,5 +640,111 @@ mod tests {
         // Stepping forward from last_column must not panic with out-of-bounds column
         assert!(search_term(&mut term, "foo", false, false, true).is_none());
         assert!(search_term(&mut term, "foo", false, true, true).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_supports_no_gatilho_staging_before_submit() {
+        let settings = Settings::default();
+        let palettes = crate::palette::load_all_palettes();
+        let mint = palettes.iter().find(|p| p.id == "Mint").unwrap();
+        let cmd = vec!["/bin/sh".to_string()];
+        let backend = TerminalBackend::spawn(&settings, &mint.dark, Some(&cmd), None, &[])
+            .expect("PTY spawn should succeed");
+
+        // Wait briefly for the initial shell prompt to settle
+        std::thread::sleep(Duration::from_millis(150));
+        while backend.event_rx.try_recv().is_ok() {}
+
+        // Stage command WITHOUT '\r' (No Gatilho); format keeps literal distinct from evaluated output
+        let staged = "printf 'STAGED_%s_OK\\n' 'TRIGGER'";
+        backend.write_bytes(staged.as_bytes());
+        std::thread::sleep(Duration::from_millis(150));
+        while backend.event_rx.try_recv().is_ok() {}
+        let before_enter = backend.rows_text(Line(0), Line(8));
+        assert!(
+            before_enter.contains("STAGED_%s_OK"),
+            "expected staged command to appear on prompt line; grid was: {before_enter}"
+        );
+        assert!(
+            !before_enter.contains("STAGED_TRIGGER_OK"),
+            "command must remain staged without executing before Enter; grid was: {before_enter}"
+        );
+
+        // Now press Enter ('\r') and verify execution
+        backend.write_bytes(b"\r");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut executed = false;
+        while Instant::now() < deadline {
+            if backend.event_rx.try_recv().is_ok() {
+                let text = backend.rows_text(Line(0), Line(8));
+                if text.contains("STAGED_TRIGGER_OK") {
+                    executed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(executed, "expected staged command to execute after Enter");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_detects_alt_screen_bracketed_paste_and_receives_draft_without_submit() {
+        let settings = Settings::default();
+        let palettes = crate::palette::load_all_palettes();
+        let mint = palettes.iter().find(|p| p.id == "Mint").unwrap();
+        let cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf '\\033[?1049h\\033[?2004h'; exec cat".to_string(),
+        ];
+        let backend = TerminalBackend::spawn(&settings, &mint.dark, Some(&cmd), None, &[])
+            .expect("PTY spawn should succeed");
+
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        let mut ready = false;
+        while Instant::now() < ready_deadline {
+            while backend.event_rx.try_recv().is_ok() {}
+            if backend
+                .mode()
+                .contains(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE)
+            {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            ready,
+            "expected ALT_SCREEN | BRACKETED_PASTE mode; got {:?}",
+            backend.mode()
+        );
+
+        let draft = "Use the skill loki: ";
+        backend.write_bytes(b"\x1b[200~");
+        backend.write_bytes(draft.as_bytes());
+        backend.write_bytes(b"\x1b[201~");
+
+        let read_deadline = Instant::now() + Duration::from_secs(3);
+        let mut received = false;
+        let mut grid = String::new();
+        while Instant::now() < read_deadline {
+            while backend.event_rx.try_recv().is_ok() {}
+            grid = backend.rows_text(Line(0), Line(8));
+            if grid.contains("Use the skill loki:")
+                && backend
+                    .mode()
+                    .contains(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE)
+            {
+                received = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            received,
+            "expected bracketed-paste draft in ALT_SCREEN grid; got:\n{grid}"
+        );
     }
 }

@@ -103,7 +103,11 @@ fn load_active_translations() -> HashMap<String, &'static str> {
 
 fn find_po_for_locale(locale: &str) -> Option<&'static str> {
     let normalized = normalize_locale(locale);
-    if normalized.is_empty() || normalized.starts_with("en_US") || normalized == "en" || normalized == "C" {
+    if normalized.is_empty()
+        || normalized.starts_with("en_US")
+        || normalized == "en"
+        || normalized == "C"
+    {
         return None;
     }
     if let Some((_, content)) = PO_FILES.iter().find(|(lang, _)| *lang == normalized) {
@@ -119,7 +123,10 @@ fn find_po_for_locale(locale: &str) -> Option<&'static str> {
 
 fn normalize_locale(raw: &str) -> String {
     let without_encoding = raw.split('.').next().unwrap_or(raw);
-    let without_mod = without_encoding.split('@').next().unwrap_or(without_encoding);
+    let without_mod = without_encoding
+        .split('@')
+        .next()
+        .unwrap_or(without_encoding);
     without_mod.trim().replace('-', "_")
 }
 
@@ -153,7 +160,9 @@ fn detect_locale() -> String {
         {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
-                let cleaned = line.trim().trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')');
+                let cleaned = line
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')');
                 if !cleaned.is_empty() {
                     return cleaned.to_string();
                 }
@@ -175,7 +184,9 @@ pub fn parse_po(raw: &str) -> HashMap<String, String> {
     }
     let mut state = State::None;
 
-    let flush = |id: &mut Option<String>, str_val: &mut Option<String>, map: &mut HashMap<String, String>| {
+    let flush = |id: &mut Option<String>,
+                 str_val: &mut Option<String>,
+                 map: &mut HashMap<String, String>| {
         if let (Some(k), Some(v)) = (id.take(), str_val.take())
             && !k.is_empty()
             && !v.is_empty()

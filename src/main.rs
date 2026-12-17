@@ -1,3 +1,6 @@
+mod agent_hooks;
+mod ai_contexts;
+mod ai_contexts_view;
 mod app_state;
 mod assets;
 mod config;
@@ -7,6 +10,7 @@ mod i18n;
 mod palette;
 mod preferences;
 mod shell;
+mod split_pane;
 mod terminal_backend;
 mod terminal_view;
 mod text_input;
@@ -17,9 +21,11 @@ use std::path::PathBuf;
 use gpui::{App, AppContext, Menu, MenuItem, SystemMenuType, prelude::*};
 use gpui_platform::application;
 
+use crate::ai_contexts::{AgentProfile, expand_tilde};
 use crate::app_state::{
-    APP_ID, AppState, CloseTab, NewTab, NewWindow, OpenAbout, OpenPreferences, OpenShortcuts,
-    QuitApp, apply_app_appearance, register_keybindings, spawn_new_window, term_window_options,
+    APP_ID, AppState, CloseTab, FocusContextSearch, NewTab, NewWindow, OpenAbout, OpenPreferences,
+    OpenShortcuts, OpenSkillLauncher, QuitApp, ToggleContextSidebar, apply_app_appearance,
+    register_keybindings, spawn_new_window, term_window_options,
 };
 use crate::assets::VelocittyAssets;
 use crate::config::home_dir;
@@ -32,6 +38,20 @@ struct CliOptions {
     command: Option<Vec<String>>,
     new_window: bool,
     new_tab: bool,
+    contexts_roots: Vec<PathBuf>,
+    context: Option<String>,
+    agent: Option<String>,
+}
+
+fn resolve_cli_path(raw: &str) -> PathBuf {
+    let p = expand_tilde(raw);
+    if p.is_absolute() {
+        p
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| home_dir())
+            .join(p)
+    }
 }
 
 fn parse_cli(args: &[String]) -> CliOptions {
@@ -40,6 +60,9 @@ fn parse_cli(args: &[String]) -> CliOptions {
     let mut command: Option<Vec<String>> = None;
     let mut new_window = false;
     let mut new_tab = false;
+    let mut contexts_roots: Vec<PathBuf> = Vec::new();
+    let mut context: Option<String> = None;
+    let mut agent: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -73,6 +96,24 @@ fn parse_cli(args: &[String]) -> CliOptions {
             continue;
         } else if let Some(val) = arg.strip_prefix("--title=") {
             title = Some(val.to_string());
+        } else if arg == "--contexts-root" && i + 1 < args.len() {
+            contexts_roots.push(resolve_cli_path(&args[i + 1]));
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--contexts-root=") {
+            contexts_roots.push(resolve_cli_path(val));
+        } else if arg == "--context" && i + 1 < args.len() {
+            context = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--context=") {
+            context = Some(val.to_string());
+        } else if arg == "--agent" && i + 1 < args.len() {
+            agent = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--agent=") {
+            agent = Some(val.to_string());
         } else if arg == "--new-window" {
             new_window = true;
         } else if arg == "--tab" {
@@ -81,18 +122,7 @@ fn parse_cli(args: &[String]) -> CliOptions {
         i += 1;
     }
 
-    let resolved_cwd = cwd.map(|c| {
-        let p = PathBuf::from(&c);
-        if p.is_absolute() {
-            c
-        } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| home_dir())
-                .join(p)
-                .to_string_lossy()
-                .into_owned()
-        }
-    });
+    let resolved_cwd = cwd.map(|c| resolve_cli_path(&c).to_string_lossy().into_owned());
 
     CliOptions {
         cwd: resolved_cwd,
@@ -100,6 +130,9 @@ fn parse_cli(args: &[String]) -> CliOptions {
         command,
         new_window,
         new_tab,
+        contexts_roots,
+        context,
+        agent,
     }
 }
 
@@ -118,6 +151,10 @@ fn setup_app_menus(cx: &mut App) {
         Menu::new(tr("Shell")).items([
             MenuItem::action(tr("New Tab"), NewTab),
             MenuItem::action(tr("New Window"), NewWindow),
+            MenuItem::separator(),
+            MenuItem::action("Toggle AI Contexts Sidebar", ToggleContextSidebar),
+            MenuItem::action("Search AI Contexts", FocusContextSearch),
+            MenuItem::action("Skill Launcher", OpenSkillLauncher),
             MenuItem::separator(),
             MenuItem::action(tr("Close Tab"), CloseTab),
         ]),
@@ -153,26 +190,24 @@ fn open_startup_tabs_window(cx: &mut App) -> bool {
     };
     let options = term_window_options(cols, rows, cx);
 
-    cx.open_window(
-        options,
-        move |window, cx| {
-            let entity = cx.new(|cx| {
-                let mut win = window::TermWindow::new(win_id, window, cx);
-                win.open_startup_entries(&entries, window, cx);
-                win
-            });
-            cx.global_mut::<AppState>()
-                .windows
-                .push(entity.downgrade());
-            entity
-        },
-    )
+    cx.open_window(options, move |window, cx| {
+        let entity = cx.new(|cx| {
+            let mut win = window::TermWindow::new(win_id, window, cx);
+            win.open_startup_entries(&entries, window, cx);
+            win
+        });
+        cx.global_mut::<AppState>().windows.push(entity.downgrade());
+        entity
+    })
     .detach_and_log_err(cx);
     true
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("agent-hook") {
+        std::process::exit(agent_hooks::run_agent_hook_cli(&args));
+    }
     let cli = parse_cli(&args);
 
     let app = application().with_assets(VelocittyAssets);
@@ -190,8 +225,28 @@ fn main() {
         cx.activate(true);
     });
     app.run(move |cx: &mut App| {
+        agent_hooks::install_all_agent_hooks_for_current_exe();
         cx.set_app_identity(APP_ID, "Velocitty");
-        cx.set_global(AppState::new());
+        let mut state = AppState::new();
+        state.cli_contexts_roots = cli.contexts_roots.clone();
+        state.cli_context_query = cli.context.clone();
+        if let Some(raw_agent) = cli.agent.as_deref() {
+            if let Some(parsed) = AgentProfile::parse(raw_agent) {
+                state.cli_agent_override = Some(parsed);
+            } else {
+                let msg = format!(
+                    "Invalid --agent '{raw_agent}'; expected agy, claude, copilot, or opencode. Falling back to default."
+                );
+                eprintln!("velocitty: {msg}");
+                state.cli_warnings.push(msg);
+            }
+        }
+        let (_, root_warnings) = state.effective_ai_roots();
+        for w in &root_warnings {
+            eprintln!("velocitty: {w}");
+        }
+        state.cli_warnings.extend(root_warnings);
+        cx.set_global(state);
         apply_app_appearance(cx);
         register_keybindings(cx);
         setup_app_menus(cx);
@@ -219,10 +274,51 @@ fn main() {
             app_state::open_about_window(cx);
         });
 
+        let has_ai_cli = !cli.contexts_roots.is_empty()
+            || cli.context.is_some()
+            || cli.agent.is_some();
         let opened_startup = open_startup_tabs_window(cx);
-        if !opened_startup || cli.new_window || cli.new_tab || cli.command.is_some() || cli.cwd.is_some() {
+        if !opened_startup
+            || cli.new_window
+            || cli.new_tab
+            || cli.command.is_some()
+            || cli.cwd.is_some()
+            || has_ai_cli
+        {
             spawn_new_window(cli.command, cli.cwd, cli.title, cx);
         }
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_extracts_ai_context_flags() {
+        let args: Vec<String> = vec![
+            "velocitty",
+            "--contexts-root",
+            "/tmp/Workspace",
+            "--contexts-root=/tmp/Personal",
+            "--context",
+            "DevOps-Hub",
+            "--agent=copilot",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let cli = parse_cli(&args);
+        assert_eq!(
+            cli.contexts_roots,
+            vec![
+                PathBuf::from("/tmp/Workspace"),
+                PathBuf::from("/tmp/Personal")
+            ]
+        );
+        assert_eq!(cli.context.as_deref(), Some("DevOps-Hub"));
+        assert_eq!(cli.agent.as_deref(), Some("copilot"));
+    }
 }

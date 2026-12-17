@@ -57,6 +57,26 @@ impl Render for ShortcutsWindow {
                     (tr("Customize Tab"), "F2"),
                     (tr("View Custom Tabs"), "F3"),
                     (tr("View All Tabs"), "F4"),
+                    (
+                        "Toggle AI Contexts Sidebar",
+                        if is_mac { "⌘B" } else { "Ctrl+Shift+B" },
+                    ),
+                    (
+                        "Search AI Contexts",
+                        if is_mac {
+                            "⌘K / F5"
+                        } else {
+                            "Ctrl+Shift+K / F5"
+                        },
+                    ),
+                    (
+                        "Skill Launcher (agy / claude / copilot)",
+                        if is_mac {
+                            "⌘⇧S / F6"
+                        } else {
+                            "Ctrl+Shift+S / F6"
+                        },
+                    ),
                     (tr("Main Menu"), "F10"),
                     (tr("Full Screen"), if is_mac { "⌃⌘F / F11" } else { "F11" }),
                     (tr("Preferences"), if is_mac { "⌘," } else { "Ctrl+," }),
@@ -77,6 +97,40 @@ impl Render for ShortcutsWindow {
                     (tr("Zoom In"), if is_mac { "⌘+" } else { "Ctrl++" }),
                     (tr("Zoom Out"), if is_mac { "⌘-" } else { "Ctrl+-" }),
                     (tr("Reset Zoom"), if is_mac { "⌘0" } else { "Ctrl+0" }),
+                ],
+            ),
+            (
+                "Split Panes",
+                &[
+                    ("Split Vertical", if is_mac { "⌘D" } else { "Ctrl+Shift+D" }),
+                    (
+                        "Split Horizontal",
+                        if is_mac { "⌘⇧D" } else { "Ctrl+Shift+E" },
+                    ),
+                    (
+                        "Focus Pane Up / Down / Left / Right",
+                        if is_mac {
+                            "⌘⌥↑ / ↓ / ← / →"
+                        } else {
+                            "Ctrl+Alt+↑ / ↓ / ← / →"
+                        },
+                    ),
+                    (
+                        "Next / Previous Pane",
+                        if is_mac {
+                            "⌘] / ⌘["
+                        } else {
+                            "Ctrl+Alt+] / ["
+                        },
+                    ),
+                    (
+                        "Detach Tab to TTY Window",
+                        if is_mac { "⌘⌥N" } else { "Ctrl+Alt+N" },
+                    ),
+                    (
+                        "Reattach Tab to Main Window",
+                        if is_mac { "⌘⌥R" } else { "Ctrl+Alt+R" },
+                    ),
                 ],
             ),
             (
@@ -101,7 +155,10 @@ impl Render for ShortcutsWindow {
                     (tr("Last Active Tab"), "Ctrl+End"),
                     (tr("Move Tab Left"), "Ctrl+Shift+PageUp"),
                     (tr("Move Tab Right"), "Ctrl+Shift+PageDown"),
-                    (tr("Switch to Tab 1"), if is_mac { "⌘1 / ⌥1" } else { "Alt+1" }),
+                    (
+                        tr("Switch to Tab 1"),
+                        if is_mac { "⌘1 / ⌥1" } else { "Alt+1" },
+                    ),
                     (tr("Switch to Tab 10"), "Alt+0"),
                 ],
             ),
@@ -154,26 +211,30 @@ impl Render for ShortcutsWindow {
                                     .border_1()
                                     .border_color(border)
                                     .overflow_hidden()
-                                    .children(items.iter().enumerate().map(|(idx, (label, accel))| {
-                                        div()
-                                            .px_3p5()
-                                            .py_2()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .when(idx > 0, |d| d.border_t_1().border_color(border))
-                                            .child(div().text_sm().child(*label))
-                                            .child(
-                                                div()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(kbd_bg)
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(*accel),
-                                            )
-                                    })),
+                                    .children(items.iter().enumerate().map(
+                                        |(idx, (label, accel))| {
+                                            div()
+                                                .px_3p5()
+                                                .py_2()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .when(idx > 0, |d| {
+                                                    d.border_t_1().border_color(border)
+                                                })
+                                                .child(div().text_sm().child(*label))
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(kbd_bg)
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(*accel),
+                                                )
+                                        },
+                                    )),
                             )
                     })),
             )

@@ -7,10 +7,11 @@ cd "$ROOT_DIR"
 
 APP_NAME="Velocitty"
 EXEC_NAME="velocitty"
-MAINTAINER="Carlos Felipe Araújo <carlosxfelipe@gmail.com>"
+MAINTAINER="João Neto <joao.gsneto@gmail.com>"
 DIST_DIR="${ROOT_DIR}/dist"
 
 BUILD_DEB=true
+BUILD_RPM=true
 BUILD_TAR=true
 LOCAL_INSTALL=false
 TARGET_TRIPLE=""
@@ -22,6 +23,7 @@ Usage: ./build_linux.sh [options]
 Options:
   --target <triple>   Build for a specific Rust target triple
   --no-deb            Skip .deb package creation
+  --no-rpm            Skip .rpm package creation
   --no-tar            Skip .tar.gz archive creation
   --install           Install into ~/.local (bin, desktop entry, icon)
   -h, --help          Show this help message
@@ -40,6 +42,10 @@ while [[ $# -gt 0 ]]; do
 			;;
 		--no-deb)
 			BUILD_DEB=false
+			shift
+			;;
+		--no-rpm)
+			BUILD_RPM=false
 			shift
 			;;
 		--no-tar)
@@ -83,18 +89,22 @@ map_arch() {
 		x86_64|amd64)
 			ARCH="x86_64"
 			DEB_ARCH="amd64"
+			RPM_ARCH="x86_64"
 			;;
 		aarch64|arm64)
 			ARCH="aarch64"
 			DEB_ARCH="arm64"
+			RPM_ARCH="aarch64"
 			;;
 		armv7l|armhf)
 			ARCH="armv7"
 			DEB_ARCH="armhf"
+			RPM_ARCH="armv7hl"
 			;;
 		*)
 			ARCH="$raw"
 			DEB_ARCH="$raw"
+			RPM_ARCH="$raw"
 			;;
 	esac
 }
@@ -122,13 +132,13 @@ write_desktop_entry() {
 	cat > "$dst" <<'EOF'
 [Desktop Entry]
 Name=Velocitty
-Comment=Fast, intuitive terminal emulator in Rust & GPUI
+Comment=GPU-accelerated terminal & AI Context Manager in Rust & GPUI
 Exec=velocitty
 Icon=velocitty
 Terminal=false
 Type=Application
 Categories=System;TerminalEmulator;
-Keywords=terminal;shell;prompt;command;pty;
+Keywords=terminal;shell;prompt;command;pty;ai;agent;
 StartupWMClass=velocitty
 EOF
 	if command -v desktop-file-validate >/dev/null 2>&1; then
@@ -138,15 +148,17 @@ EOF
 
 VERSION="$(read_version)"
 
+TARGET_BASE="${CARGO_TARGET_DIR:-target}"
+
 if [[ -n "$TARGET_TRIPLE" ]]; then
 	echo "🦀 Compiling Rust release binary for ${TARGET_TRIPLE}..."
 	cargo build --release --target "$TARGET_TRIPLE"
-	BIN_SRC="target/${TARGET_TRIPLE}/release/${EXEC_NAME}"
+	BIN_SRC="${TARGET_BASE}/${TARGET_TRIPLE}/release/${EXEC_NAME}"
 	map_arch "${TARGET_TRIPLE%%-*}"
 else
 	echo "🦀 Compiling Rust release binary..."
 	cargo build --release
-	BIN_SRC="target/release/${EXEC_NAME}"
+	BIN_SRC="${TARGET_BASE}/release/${EXEC_NAME}"
 	map_arch "$(uname -m)"
 fi
 
@@ -245,10 +257,111 @@ echo "✅ Successfully staged: dist/${BUNDLE_NAME}"
 
 if [[ "$BUILD_TAR" == true ]]; then
 	TAR_NAME="${BUNDLE_NAME}.tar.gz"
-	rm -f "${DIST_DIR}/${TAR_NAME}"
+	STABLE_TAR_NAME="velocitty-linux-${ARCH}.tar.gz"
+	rm -f "${DIST_DIR}/${TAR_NAME}" "${DIST_DIR}/${STABLE_TAR_NAME}"
 	echo "📦 Creating tarball: dist/${TAR_NAME}"
 	tar -C "$DIST_DIR" -czf "${DIST_DIR}/${TAR_NAME}" "$BUNDLE_NAME"
-	echo "✅ Successfully packaged: dist/${TAR_NAME}"
+	cp -f "${DIST_DIR}/${TAR_NAME}" "${DIST_DIR}/${STABLE_TAR_NAME}"
+	echo "✅ Successfully packaged: dist/${TAR_NAME} and dist/${STABLE_TAR_NAME}"
+fi
+
+if [[ "$BUILD_RPM" == true ]]; then
+	if command -v rpmbuild >/dev/null 2>&1; then
+		RPM_TOPDIR="$(mktemp -d)"
+		RPM_SRC_ROOT="${RPM_TOPDIR}/SOURCES/${EXEC_NAME}-${VERSION}"
+		mkdir -p \
+			"${RPM_TOPDIR}/BUILD" \
+			"${RPM_TOPDIR}/BUILDROOT" \
+			"${RPM_TOPDIR}/RPMS" \
+			"${RPM_TOPDIR}/SOURCES" \
+			"${RPM_TOPDIR}/SPECS" \
+			"${RPM_TOPDIR}/SRPMS" \
+			"$RPM_SRC_ROOT"
+
+		cp -a "${BUNDLE_DIR}/bin" "${RPM_SRC_ROOT}/"
+		cp -a "${BUNDLE_DIR}/share" "${RPM_SRC_ROOT}/"
+		if [[ -f "${BUNDLE_DIR}/LICENSE" ]]; then
+			cp -a "${BUNDLE_DIR}/LICENSE" "${RPM_SRC_ROOT}/LICENSE"
+		fi
+		tar -C "${RPM_TOPDIR}/SOURCES" -czf "${RPM_TOPDIR}/SOURCES/${EXEC_NAME}-${VERSION}.tar.gz" "${EXEC_NAME}-${VERSION}"
+
+		SPEC_FILE="${RPM_TOPDIR}/SPECS/${EXEC_NAME}.spec"
+		cat > "$SPEC_FILE" <<EOF
+%global debug_package %{nil}
+
+Name:           ${EXEC_NAME}
+Version:        ${VERSION}
+Release:        1%{?dist}
+Summary:        GPU-accelerated terminal emulator and AI Context Manager in Rust & GPUI
+License:        GPL-3.0-or-later
+URL:            https://github.com/webjoaoneto/velocitty
+Source0:        %{name}-%{version}.tar.gz
+
+Requires:       libxkbcommon
+Requires:       libxkbcommon-x11
+Requires:       libxcb
+Requires:       libwayland-client
+Requires:       freetype
+Requires:       fontconfig
+Requires:       openssl-libs
+Requires:       vulkan-loader
+Recommends:     mesa-vulkan-drivers
+
+%description
+Velocitty is a GPU-accelerated terminal emulator and AI Context / Agent Session
+Manager built in Rust using GPUI, alacritty_terminal, and portable-pty.
+
+%prep
+%setup -q
+
+%build
+# Prebuilt release binary staged by build_linux.sh
+
+%install
+rm -rf %{buildroot}
+install -Dm755 bin/velocitty %{buildroot}%{_bindir}/velocitty
+install -Dm644 share/applications/velocitty.desktop %{buildroot}%{_datadir}/applications/velocitty.desktop
+install -Dm644 share/icons/hicolor/scalable/apps/velocitty.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/velocitty.svg
+rm -f files.list
+echo "%{_bindir}/velocitty" >> files.list
+echo "%{_datadir}/applications/velocitty.desktop" >> files.list
+echo "%{_datadir}/icons/hicolor/scalable/apps/velocitty.svg" >> files.list
+for size in 128 256; do
+  if [ -f "share/icons/hicolor/\${size}x\${size}/apps/velocitty.png" ]; then
+    install -Dm644 "share/icons/hicolor/\${size}x\${size}/apps/velocitty.png" "%{buildroot}%{_datadir}/icons/hicolor/\${size}x\${size}/apps/velocitty.png"
+    echo "%{_datadir}/icons/hicolor/\${size}x\${size}/apps/velocitty.png" >> files.list
+  fi
+done
+
+%post
+update-desktop-database %{_datadir}/applications >/dev/null 2>&1 || :
+gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
+
+%postun
+update-desktop-database %{_datadir}/applications >/dev/null 2>&1 || :
+gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
+
+%files -f files.list
+%license LICENSE
+EOF
+
+		echo "📦 Creating RPM package for ${RPM_ARCH}..."
+		rpmbuild -bb --define "_topdir ${RPM_TOPDIR}" --target "${RPM_ARCH}" "$SPEC_FILE" >/dev/null
+		BUILT_RPM="$(find "${RPM_TOPDIR}/RPMS" -name '*.rpm' -type f | head -n 1)"
+		if [[ -z "$BUILT_RPM" ]]; then
+			echo "❌ Error: rpmbuild did not produce an .rpm file" >&2
+			rm -rf "$RPM_TOPDIR"
+			exit 1
+		fi
+		RPM_VERSIONED="${EXEC_NAME}-${VERSION}-1.${RPM_ARCH}.rpm"
+		RPM_STABLE="${EXEC_NAME}-${RPM_ARCH}.rpm"
+		cp -f "$BUILT_RPM" "${DIST_DIR}/${RPM_VERSIONED}"
+		cp -f "$BUILT_RPM" "${DIST_DIR}/${RPM_STABLE}"
+		rm -rf "$RPM_TOPDIR"
+		echo "✅ Successfully packaged: dist/${RPM_VERSIONED} and dist/${RPM_STABLE}"
+	else
+		echo "⚠️  Warning: rpmbuild not found, skipping .rpm package"
+	fi
 fi
 
 if [[ "$BUILD_DEB" == true ]]; then

@@ -1,12 +1,14 @@
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point as TermPoint, Side};
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{TermMode, point_to_viewport, viewport_to_point};
-use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape as AnsiCursorShape, NamedColor};
+use alacritty_terminal::vte::ansi::{
+    Color as AnsiColor, CursorShape as AnsiCursorShape, NamedColor,
+};
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
@@ -16,7 +18,11 @@ use gpui::{
 };
 use regex::Regex;
 
-use crate::config::{CursorBlink, CursorShape, ScrollbarVisibility, Settings};
+use crate::agent_hooks::{
+    ENV_STATUS_FILE, ENV_TAB_ID, HookActivityState, cleanup_tab_hook_status, read_tab_hook_status,
+    status_file_for_tab,
+};
+use crate::config::{CursorBlink, CursorShape, ScrollbarVisibility, Settings, home_dir};
 use crate::custom_tabs::{CustomTabEntry, CustomTabSnapshot};
 use crate::i18n::tr;
 use crate::palette::{CustomColor, PaletteScheme, RgbColor};
@@ -31,7 +37,175 @@ const TERMINAL_MARGIN: f32 = 6.0;
 const SETTLE_MS: u64 = 700;
 const PROMPT_SETTLE_MS: u64 = 150;
 const FIRST_PROMPT_WAIT_MS: u64 = 2000;
+const AGENT_DRAFT_MIN_READY_MS: u64 = 650;
+const AGENT_DRAFT_QUIET_MS: u64 = 350;
+const AGENT_DRAFT_MAX_READY_MS: u64 = 1500;
+const AGENT_DRAFT_TIMEOUT_MS: u64 = 12_000;
+const AGENT_DRAFT_POLL_MS: u64 = 150;
+const ACTIVITY_WORKING_WINDOW_MS: u64 = 3_000;
+const ACTIVITY_JUST_SUBMITTED_MS: u64 = 1_500;
+const ACTIVITY_STARTUP_GRACE_MS: u64 = 900;
 const MAX_LAST_OUTPUT_ROWS: i32 = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentActivity {
+    Working,
+    Waiting,
+    Done,
+    Error,
+    Idle,
+}
+
+impl AgentActivity {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Working => Some("working"),
+            Self::Waiting => Some("waiting"),
+            Self::Done => Some("done"),
+            Self::Error => Some("error"),
+            Self::Idle => None,
+        }
+    }
+
+    pub fn tab_subtitle(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Waiting => "waiting",
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Idle => "Ocioso",
+        }
+    }
+}
+
+impl From<HookActivityState> for AgentActivity {
+    fn from(state: HookActivityState) -> Self {
+        match state {
+            HookActivityState::Working => Self::Working,
+            HookActivityState::Waiting => Self::Waiting,
+            HookActivityState::Done => Self::Done,
+            HookActivityState::Error => Self::Error,
+            HookActivityState::Idle => Self::Idle,
+        }
+    }
+}
+
+pub(crate) fn text_looks_like_approval_prompt(screen_tail: &str) -> bool {
+    let lower = screen_tail.to_ascii_lowercase();
+    [
+        "[y/n]",
+        "(y/n)",
+        "allow ",
+        "approve",
+        "permission",
+        "do you want to",
+        "proceed?",
+        "continue?",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_agent_activity(
+    hook_activity: Option<AgentActivity>,
+    session_kind: SessionKind,
+    recent_output: bool,
+    has_pending_draft: bool,
+    needs_attention: bool,
+    used_with_output: bool,
+    approval_prompt: bool,
+    just_submitted: bool,
+) -> AgentActivity {
+    if let Some(hook) = hook_activity {
+        // Keep persistent Done/Error across Idle shell transitions (matching iTerm2's `done` tab subtitle);
+        // only fall back when a foreground agent exits back to an Idle shell while stuck on Working/Waiting.
+        if !(session_kind == SessionKind::Idle
+            && matches!(hook, AgentActivity::Working | AgentActivity::Waiting))
+        {
+            return hook;
+        }
+    }
+    match session_kind {
+        SessionKind::Idle => {
+            if needs_attention {
+                AgentActivity::Done
+            } else {
+                AgentActivity::Idle
+            }
+        }
+        SessionKind::Active | SessionKind::Remote | SessionKind::Admin => {
+            if recent_output || has_pending_draft {
+                AgentActivity::Working
+            } else if approval_prompt {
+                AgentActivity::Waiting
+            } else if needs_attention || (used_with_output && !just_submitted) {
+                AgentActivity::Done
+            } else {
+                AgentActivity::Idle
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_ai_osc_title(raw: &str, cwd: &str) -> Option<String> {
+    let stripped: String = raw
+        .trim()
+        .trim_start_matches(|c: char| {
+            ('\u{2800}'..='\u{28FF}').contains(&c)
+                || matches!(
+                    c,
+                    '✳' | '✦' | '✧' | '●' | '○' | '◆' | '▸' | '▶' | '⚡' | ' '
+                )
+        })
+        .trim()
+        .to_string();
+
+    if stripped.chars().count() < 2 {
+        return None;
+    }
+    if stripped.starts_with('~')
+        || stripped.starts_with('/')
+        || stripped.starts_with("./")
+        || stripped.starts_with("../")
+        || stripped.contains(":~")
+        || stripped.contains(":/")
+    {
+        return None;
+    }
+    if let Some(base) = Path::new(cwd).file_name().and_then(|n| n.to_str())
+        && stripped.eq_ignore_ascii_case(base)
+    {
+        return None;
+    }
+
+    let lower = stripped.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "zsh"
+            | "-zsh"
+            | "bash"
+            | "-bash"
+            | "sh"
+            | "-sh"
+            | "fish"
+            | "claude"
+            | "claude code"
+            | "agy"
+            | "antigravity"
+            | "copilot"
+            | "github copilot"
+            | "opencode"
+            | "node"
+            | "python"
+            | "python3"
+            | "velocitty"
+    ) {
+        return None;
+    }
+
+    Some(stripped)
+}
 
 #[derive(Debug, Clone)]
 pub enum TermTabEvent {
@@ -41,6 +215,9 @@ pub enum TermTabEvent {
     Closed,
     NewTab,
     NewWindow,
+    SplitVertical,
+    SplitHorizontal,
+    ClosePane,
     ZoomStep(i32),
 }
 
@@ -93,11 +270,25 @@ struct ContextMenuState {
     has_selection: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct AiContextTabInit {
+    pub context_id: String,
+    pub title: Option<String>,
+    pub color: Option<CustomColor>,
+    pub command: Option<String>,
+    pub submit: bool,
+    pub draft: Option<String>,
+}
+
 pub struct TermTab {
     pub id: u64,
     pub backend: TerminalBackend,
     pub focus_handle: FocusHandle,
     pub custom_entry_id: Option<u64>,
+    pub ai_context_id: Option<String>,
+    pub context_title: Option<String>,
+    pub ai_osc_title: Option<String>,
+    pub hook_prompt_title: Option<String>,
     pub custom_title: Option<String>,
     pub custom_color: Option<CustomColor>,
     pub run_command: Option<String>,
@@ -108,14 +299,26 @@ pub struct TermTab {
     pub window_title: String,
     pub osc_title: Option<String>,
     pub session_state: SessionState,
+    pub pinned: bool,
+    pub activity: AgentActivity,
+    hook_status_path: PathBuf,
+    hook_status_mtime: Option<SystemTime>,
+    hook_activity: Option<AgentActivity>,
     pub needs_attention: bool,
     pub used: bool,
     pub shell_exited: bool,
     pub closing: bool,
     pub last_output: Option<String>,
     command_started_line: Option<i32>,
-    pending_command: Option<String>,
-    pending_prompt_scheduled: bool,
+    last_pty_output_at: Option<Instant>,
+    last_user_input_at: Option<Instant>,
+    pub pending_command: Option<String>,
+    pub pending_command_submit: bool,
+    pending_wakeup_gen: u64,
+    pub pending_draft: Option<String>,
+    draft_armed_at: Option<Instant>,
+    draft_tui_ready_at: Option<Instant>,
+    last_draft_wakeup_at: Option<Instant>,
     settings: Settings,
     scheme: PaletteScheme,
     created_at: Instant,
@@ -124,6 +327,9 @@ pub struct TermTab {
     hud_generation: u64,
     cursor_blink_on: bool,
     is_selecting: bool,
+    mouse_pressed_button: Option<u8>,
+    last_mouse_cell: Option<(usize, usize)>,
+    last_reported_focus: Option<bool>,
     last_bounds: Option<Bounds<Pixels>>,
     last_cell_size: (Pixels, Pixels),
     search_open: bool,
@@ -139,6 +345,7 @@ pub struct TermTab {
 impl EventEmitter<TermTabEvent> for TermTab {}
 
 impl TermTab {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u64,
         settings: Settings,
@@ -146,10 +353,11 @@ impl TermTab {
         command: Option<&[String]>,
         cwd: Option<&str>,
         restore: Option<&CustomTabEntry>,
+        ai_init: Option<AiContextTabInit>,
         cx: &mut Context<Self>,
     ) -> Result<Self, String> {
         let started_with_command = command.is_some();
-        let runs_startup = !started_with_command && restore.is_none();
+        let runs_startup = !started_with_command && restore.is_none() && ai_init.is_none();
         let effective_cwd = restore
             .map(|r| r.cwd.as_str())
             .or(cwd)
@@ -159,21 +367,54 @@ impl TermTab {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| existing_directory(None).to_string_lossy().into_owned());
 
-        let backend = TerminalBackend::spawn(&settings, &scheme, command, Some(&cwd_str))?;
+        let hook_status_path = status_file_for_tab(id);
+        cleanup_tab_hook_status(&hook_status_path);
+        let id_str = id.to_string();
+        let status_path_str = hook_status_path.to_string_lossy().into_owned();
+        let extra_env = [
+            (ENV_TAB_ID, id_str.as_str()),
+            (ENV_STATUS_FILE, status_path_str.as_str()),
+        ];
 
+        let backend =
+            TerminalBackend::spawn(&settings, &scheme, command, Some(&cwd_str), &extra_env)?;
+
+        let custom_entry_id = if ai_init.is_some() {
+            None
+        } else {
+            restore.map(|r| r.id)
+        };
+        let ai_context_id = ai_init.as_ref().map(|a| a.context_id.clone());
+        let context_title = ai_init.as_ref().and_then(|a| a.title.clone());
         let custom_title = restore.and_then(|r| r.title.clone());
-        let custom_color = restore.and_then(|r| r.custom_color());
+        let custom_color = ai_init
+            .as_ref()
+            .and_then(|a| a.color)
+            .or_else(|| restore.and_then(|r| r.custom_color()));
         let run_command = restore.and_then(|r| r.run.clone());
         let startup = restore.is_some_and(|r| r.startup);
-        let custom_entry_id = restore.map(|r| r.id);
 
-        let pending_command = if let Some(run) = run_command.as_deref().filter(|s| !s.is_empty()) {
-            Some(run.to_string())
+        let (pending_command, pending_command_submit) = if let Some(ai_cmd) = ai_init
+            .as_ref()
+            .and_then(|a| a.command.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            (
+                Some(ai_cmd.to_string()),
+                ai_init.as_ref().is_none_or(|a| a.submit),
+            )
+        } else if let Some(run) = run_command.as_deref().filter(|s| !s.is_empty()) {
+            (Some(run.to_string()), true)
         } else if runs_startup && !settings.startup_command.trim().is_empty() {
-            Some(settings.startup_command.trim().to_string())
+            (Some(settings.startup_command.trim().to_string()), true)
         } else {
-            None
+            (None, true)
         };
+
+        let pending_draft = ai_init
+            .as_ref()
+            .and_then(|a| a.draft.clone())
+            .filter(|s| !s.is_empty());
 
         let weak = cx.weak_entity();
         let search_input = cx.new(|cx| {
@@ -222,7 +463,7 @@ impl TermTab {
         });
 
         let link_regex = Regex::new(
-            r#"(?i)(?:(?:https?|ftp)://|www\.|mailto:)[^\s<>"'`{}|\\^\[\]]+[^\s<>"'`{}|\\^\[\].,;:!?)]"#,
+            r#"(?i)(?:(?:https?|ftp|file)://|www\.|mailto:)[^\s<>"'`{}|\\^\[\]]+[^\s<>"'`{}|\\^\[\].,;:!?)]"#,
         )
         .expect("valid link regex");
 
@@ -232,6 +473,10 @@ impl TermTab {
             backend,
             focus_handle: cx.focus_handle(),
             custom_entry_id,
+            ai_context_id,
+            context_title,
+            ai_osc_title: None,
+            hook_prompt_title: None,
             custom_title,
             custom_color,
             run_command,
@@ -242,14 +487,26 @@ impl TermTab {
             window_title: default_title,
             osc_title: None,
             session_state: SessionState::default(),
+            pinned: false,
+            activity: AgentActivity::Idle,
+            hook_status_path,
+            hook_status_mtime: None,
+            hook_activity: None,
             needs_attention: false,
             used: false,
             shell_exited: false,
             closing: false,
             last_output: None,
             command_started_line: None,
+            last_pty_output_at: None,
+            last_user_input_at: None,
             pending_command,
-            pending_prompt_scheduled: false,
+            pending_command_submit,
+            pending_wakeup_gen: 0,
+            pending_draft,
+            draft_armed_at: None,
+            draft_tui_ready_at: None,
+            last_draft_wakeup_at: None,
             last_size: (settings.default_columns, settings.default_rows),
             settings,
             scheme,
@@ -258,6 +515,9 @@ impl TermTab {
             hud_generation: 0,
             cursor_blink_on: true,
             is_selecting: false,
+            mouse_pressed_button: None,
+            last_mouse_cell: None,
+            last_reported_focus: None,
             last_bounds: None,
             last_cell_size: (px(8.0), px(18.0)),
             search_open: false,
@@ -305,9 +565,8 @@ impl TermTab {
                         return false;
                     }
                     this.poll_process_state(cx);
-                    if tick_count % 1 == 0 {
-                        this.toggle_cursor_blink(cx);
-                    }
+                    let _ = tick_count;
+                    this.toggle_cursor_blink(cx);
                     true
                 });
                 if !matches!(keep_going, Ok(true)) {
@@ -322,21 +581,231 @@ impl TermTab {
                 cx.background_executor()
                     .timer(Duration::from_millis(FIRST_PROMPT_WAIT_MS))
                     .await;
-                let _ = weak.update(cx, |this, _| {
-                    this.flush_pending_command();
+                let _ = weak.update(cx, |this, cx| {
+                    this.flush_pending_command(true, cx);
                 });
             })
             .detach();
         }
     }
 
-    fn flush_pending_command(&mut self) {
-        if let Some(cmd) = self.pending_command.take()
-            && !self.closing
-            && !self.shell_exited
+    fn clear_pending_draft(&mut self) {
+        self.pending_draft = None;
+        self.draft_armed_at = None;
+        self.draft_tui_ready_at = None;
+        self.last_draft_wakeup_at = None;
+    }
+
+    fn arm_pending_draft(&mut self, cx: &mut Context<Self>) {
+        if self.pending_draft.is_none() || self.closing || self.shell_exited {
+            return;
+        }
+        self.draft_armed_at = Some(Instant::now());
+        self.draft_tui_ready_at = None;
+        self.last_draft_wakeup_at = None;
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(AGENT_DRAFT_POLL_MS))
+                    .await;
+                let keep_waiting = weak.update(cx, |this, cx| this.poll_pending_draft(cx));
+                if !matches!(keep_waiting, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_pending_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending_draft.is_none() || self.closing || self.shell_exited {
+            self.clear_pending_draft();
+            return false;
+        }
+        if self.pending_command.is_some() {
+            return true;
+        }
+        if self
+            .draft_armed_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(AGENT_DRAFT_TIMEOUT_MS))
         {
-            let line = format!("{cmd}\r");
+            self.clear_pending_draft();
+            return false;
+        }
+        let mode = self.backend.mode();
+        if mode.contains(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE) {
+            let now = Instant::now();
+            let ready_at = *self.draft_tui_ready_at.get_or_insert(now);
+            let ready_elapsed = now.saturating_duration_since(ready_at);
+            let quiet_elapsed = self
+                .last_draft_wakeup_at
+                .map_or(ready_elapsed, |t| now.saturating_duration_since(t));
+            let settled = ready_elapsed >= Duration::from_millis(AGENT_DRAFT_MIN_READY_MS)
+                && quiet_elapsed >= Duration::from_millis(AGENT_DRAFT_QUIET_MS);
+            let timed_max = ready_elapsed >= Duration::from_millis(AGENT_DRAFT_MAX_READY_MS);
+            if (settled || timed_max)
+                && let Some(draft) = self.pending_draft.take()
+            {
+                self.draft_armed_at = None;
+                self.draft_tui_ready_at = None;
+                self.last_draft_wakeup_at = None;
+                self.paste_text(&draft);
+                self.cursor_blink_on = true;
+                cx.notify();
+                return false;
+            }
+        }
+        true
+    }
+
+    fn flush_pending_command(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.pending_command.is_none() || self.closing || self.shell_exited {
+            self.pending_command = None;
+            self.clear_pending_draft();
+            return;
+        }
+        if !force
+            && classify_pty(self.backend.pty_fd, self.backend.shell_pid).kind != SessionKind::Idle
+        {
+            return;
+        }
+        if let Some(cmd) = self.pending_command.take() {
+            if self.pending_command_submit {
+                self.used = true;
+                self.last_user_input_at = Some(Instant::now());
+                self.clear_terminal_hook_done();
+                let line = format!("{cmd}\r");
+                self.backend.write_bytes(line.as_bytes());
+                self.refresh_activity(cx);
+                if self.pending_draft.is_some() {
+                    self.arm_pending_draft(cx);
+                }
+            } else {
+                self.backend.write_bytes(cmd.as_bytes());
+                self.clear_pending_draft();
+            }
+        }
+    }
+
+    pub fn can_reuse_for_ai_launch(&self, context_id: &str, target_cwd: &Path) -> bool {
+        if self.ai_context_id.as_deref() != Some(context_id)
+            || self.shell_exited
+            || self.closing
+            || self.pending_command.is_some()
+            || self.pending_draft.is_some()
+            || !self.prompt_looks_empty()
+        {
+            return false;
+        }
+        if classify_pty(self.backend.pty_fd, self.backend.shell_pid).kind != SessionKind::Idle {
+            return false;
+        }
+        self.current_directory() == target_cwd
+    }
+
+    pub fn inject_ai_command(
+        &mut self,
+        command: &str,
+        submit: bool,
+        draft: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing || self.shell_exited {
+            return;
+        }
+        self.pending_command_submit = submit;
+        self.pending_draft = if submit {
+            draft.filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if submit {
+            self.used = true;
+            self.last_user_input_at = Some(Instant::now());
+            self.clear_terminal_hook_done();
+            let line = format!("{command}\r");
             self.backend.write_bytes(line.as_bytes());
+            self.refresh_activity(cx);
+            if self.pending_draft.is_some() {
+                self.arm_pending_draft(cx);
+            } else {
+                self.clear_pending_draft();
+            }
+        } else {
+            self.clear_pending_draft();
+            self.backend.write_bytes(command.as_bytes());
+        }
+        self.cursor_blink_on = true;
+        cx.notify();
+    }
+
+    fn screen_looks_waiting_for_approval(&self) -> bool {
+        let end = self.backend.cursor_grid_point().line.0;
+        let start = (end - 7).max(0);
+        let tail = self.backend.rows_text(Line(start), Line(end.max(start)));
+        text_looks_like_approval_prompt(&tail)
+    }
+
+    fn clear_terminal_hook_done(&mut self) {
+        if matches!(
+            self.hook_activity,
+            Some(AgentActivity::Done | AgentActivity::Error)
+        ) {
+            self.hook_activity = None;
+        }
+    }
+
+    fn poll_hook_status(&mut self) -> bool {
+        let Ok(meta) = std::fs::metadata(&self.hook_status_path) else {
+            return false;
+        };
+        let modified = meta.modified().ok();
+        if self.hook_status_mtime.is_some() && modified == self.hook_status_mtime {
+            return false;
+        }
+        let mut title_changed = false;
+        if let Some(payload) = read_tab_hook_status(&self.hook_status_path) {
+            self.hook_status_mtime = modified;
+            self.hook_activity = Some(payload.state.into());
+            if payload.event.eq_ignore_ascii_case("sessionstart") {
+                if self.ai_osc_title.take().is_some() || self.hook_prompt_title.take().is_some() {
+                    title_changed = true;
+                }
+            } else if payload.prompt_title != self.hook_prompt_title {
+                self.hook_prompt_title = payload.prompt_title;
+                title_changed = true;
+            }
+        }
+        title_changed
+    }
+
+    pub fn refresh_activity(&mut self, cx: &mut Context<Self>) {
+        if self.poll_hook_status() {
+            self.recompute_titles(cx);
+        }
+        let recent_output = self
+            .last_pty_output_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(ACTIVITY_WORKING_WINDOW_MS));
+        let just_submitted = self
+            .last_user_input_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(ACTIVITY_JUST_SUBMITTED_MS));
+        let used_with_output = self.used && self.last_pty_output_at.is_some();
+        let approval_prompt = self.session_state.kind != SessionKind::Idle
+            && self.screen_looks_waiting_for_approval();
+        let next = classify_agent_activity(
+            self.hook_activity,
+            self.session_state.kind,
+            recent_output,
+            self.pending_draft.is_some(),
+            self.needs_attention,
+            used_with_output,
+            approval_prompt,
+            just_submitted,
+        );
+        if next != self.activity {
+            self.activity = next;
+            cx.emit(TermTabEvent::StateChanged);
+            cx.notify();
         }
     }
 
@@ -368,6 +837,11 @@ impl TermTab {
                     }
                 }
                 BackendEvent::Title(title) => {
+                    if let Some(raw) = title.as_deref()
+                        && let Some(inferred) = extract_ai_osc_title(raw, &self.last_cwd)
+                    {
+                        self.ai_osc_title = Some(inferred);
+                    }
                     self.osc_title = title;
                     title_changed = true;
                 }
@@ -385,22 +859,43 @@ impl TermTab {
             self.recompute_titles(cx);
         }
         if redraw {
-            if self.pending_command.is_some() && !self.pending_prompt_scheduled {
-                self.pending_prompt_scheduled = true;
+            if self.pending_command.is_some() {
+                self.pending_wakeup_gen = self.pending_wakeup_gen.wrapping_add(1);
+                let wakeup_gen = self.pending_wakeup_gen;
                 cx.spawn(async move |weak, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(PROMPT_SETTLE_MS))
                         .await;
-                    let _ = weak.update(cx, |this, _| {
-                        this.flush_pending_command();
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.pending_wakeup_gen == wakeup_gen {
+                            this.flush_pending_command(false, cx);
+                        }
                     });
                 })
                 .detach();
+            } else if self.pending_draft.is_some() {
+                let now = Instant::now();
+                self.last_draft_wakeup_at = Some(now);
+                if self.draft_tui_ready_at.is_none()
+                    && self
+                        .backend
+                        .mode()
+                        .contains(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE)
+                {
+                    self.draft_tui_ready_at = Some(now);
+                }
+            }
+            if self.created_at.elapsed() >= Duration::from_millis(ACTIVITY_STARTUP_GRACE_MS)
+                || self.used
+                || self.session_state.kind != SessionKind::Idle
+            {
+                self.last_pty_output_at = Some(Instant::now());
             }
             if self.settings.scroll_on_output {
                 self.backend.scroll_to_bottom();
             }
             self.cursor_blink_on = true;
+            self.refresh_activity(cx);
             cx.notify();
         }
     }
@@ -426,6 +921,7 @@ impl TermTab {
             cx.emit(TermTabEvent::StateChanged);
             cx.notify();
         }
+        self.refresh_activity(cx);
     }
 
     fn capture_last_output(&mut self) {
@@ -435,9 +931,7 @@ impl TermTab {
         let end = self.backend.cursor_grid_point().line.0 - 1;
         if end >= start {
             let clamped_start = start.max(end - MAX_LAST_OUTPUT_ROWS);
-            let text = self
-                .backend
-                .rows_text(Line(clamped_start), Line(end));
+            let text = self.backend.rows_text(Line(clamped_start), Line(end));
             if !text.trim().is_empty() {
                 self.last_output = Some(text);
             }
@@ -469,7 +963,10 @@ impl TermTab {
     pub fn recompute_titles(&mut self, cx: &mut Context<Self>) {
         let base = if let Some(osc) = self.osc_title.as_deref().filter(|t| !t.trim().is_empty()) {
             let stripped = strip_local_host(osc);
-            if matches!(self.session_state.kind, SessionKind::Idle | SessionKind::Active) {
+            if matches!(
+                self.session_state.kind,
+                SessionKind::Idle | SessionKind::Active
+            ) {
                 untrim_path(&stripped, self.backend.shell_pid)
             } else {
                 stripped
@@ -487,12 +984,25 @@ impl TermTab {
         };
 
         self.auto_title = format!("{base}{suffix}");
-        self.title = match &self.custom_title {
-            Some(custom) => custom.clone(),
-            None => format!("{}{}", shorten_path(&base, self.settings.tab_folders), suffix),
+        let inferred_title = self
+            .ai_osc_title
+            .as_deref()
+            .or(self.hook_prompt_title.as_deref());
+        let resolved_override = self
+            .custom_title
+            .as_deref()
+            .or(inferred_title)
+            .or(self.context_title.as_deref());
+        self.title = match resolved_override {
+            Some(name) => name.to_string(),
+            None => format!(
+                "{}{}",
+                shorten_path(&base, self.settings.tab_folders),
+                suffix
+            ),
         };
-        self.window_title = match &self.custom_title {
-            Some(custom) => custom.clone(),
+        self.window_title = match resolved_override {
+            Some(name) => name.to_string(),
             None => format!(
                 "{}{}",
                 shorten_path(&base, self.settings.window_folders),
@@ -578,6 +1088,8 @@ impl TermTab {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
+            self.clear_pending_draft();
+            self.last_user_input_at = Some(Instant::now());
             self.paste_text(&text);
             if self.settings.scroll_on_keystroke {
                 self.backend.scroll_to_bottom();
@@ -688,18 +1200,17 @@ impl TermTab {
         }
         let rel_x = (pos.x - bounds.left()).max(px(0.0));
         let rel_y = (pos.y - bounds.top()).max(px(0.0));
-        let col = ((rel_x / cell_w).floor() as usize).min(self.backend.cols.saturating_sub(1) as usize);
-        let row = ((rel_y / line_h).floor() as usize).min(self.backend.rows.saturating_sub(1) as usize);
+        let col =
+            ((rel_x / cell_w).floor() as usize).min(self.backend.cols.saturating_sub(1) as usize);
+        let row =
+            ((rel_y / line_h).floor() as usize).min(self.backend.rows.saturating_sub(1) as usize);
         let side = if (rel_x - cell_w * col as f32) < cell_w * 0.5 {
             Side::Left
         } else {
             Side::Right
         };
         let display_offset = self.backend.term.lock().grid().display_offset();
-        let term_point = viewport_to_point(
-            display_offset,
-            TermPoint::new(row, Column(col)),
-        );
+        let term_point = viewport_to_point(display_offset, TermPoint::new(row, Column(col)));
         Some((term_point, side, col, row))
     }
 
@@ -725,6 +1236,7 @@ impl TermTab {
             row_str.push(ch);
         }
         let target_byte = byte_offsets.get(term_point.column.0).copied()?;
+        drop(term);
         for mat in self.link_regex.find_iter(&row_str) {
             if target_byte >= mat.start() && target_byte < mat.end() {
                 let raw = mat.as_str();
@@ -738,10 +1250,26 @@ impl TermTab {
                 }
             }
         }
-        None
+        extract_local_file_link(&row_str, target_byte, &self.current_directory())
     }
 
     fn open_link(&self, uri: &str) {
+        if let Some(raw_path) = uri.strip_prefix("file://") {
+            let no_frag = raw_path.split('#').next().unwrap_or(raw_path);
+            let decoded = no_frag.replace("%20", " ");
+            let candidate = Path::new(&decoded);
+            if candidate.exists() {
+                let _ = open::that_detached(candidate);
+                return;
+            }
+            if let Some(stripped) = strip_line_col_suffix(&decoded) {
+                let p = Path::new(stripped);
+                if p.exists() {
+                    let _ = open::that_detached(p);
+                }
+            }
+            return;
+        }
         if is_allowed_uri(uri) {
             let _ = open::that_detached(uri);
         }
@@ -765,8 +1293,11 @@ impl TermTab {
         let mode = self.backend.mode();
         if let Some(bytes) = encode_keystroke(ks, mode) {
             self.pending_command = None;
+            self.clear_pending_draft();
+            self.last_user_input_at = Some(Instant::now());
             if ks.key == "enter" {
                 self.used = true;
+                self.clear_terminal_hook_done();
                 let line_num = self.backend.cursor_grid_point().line.0;
                 self.command_started_line = Some(line_num);
             }
@@ -804,8 +1335,39 @@ impl TermTab {
 
         let mode = self.backend.mode();
         if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
-            self.send_mouse_report(0, col, row, true, mode);
+            self.mouse_pressed_button = Some(0);
+            self.last_mouse_cell = Some((col, row));
+            self.send_mouse_report(0, col, row, true, event.modifiers, mode);
             return;
+        }
+
+        if event.modifiers.alt && !mode.contains(TermMode::ALT_SCREEN) {
+            let vp_cursor = {
+                let term = self.backend.term.lock();
+                let content = term.renderable_content();
+                point_to_viewport(content.display_offset, content.cursor.point)
+                    .map(|vp| (vp.column.0, vp.line))
+            };
+            if let Some((cursor_col, cursor_row)) = vp_cursor
+                && row == cursor_row
+                && col != cursor_col
+            {
+                let app_cursor = mode.contains(TermMode::APP_CURSOR);
+                let seq: &[u8] = if col > cursor_col {
+                    if app_cursor { b"\x1bOC" } else { b"\x1b[C" }
+                } else if app_cursor {
+                    b"\x1bOD"
+                } else {
+                    b"\x1b[D"
+                };
+                let steps = cursor_col.abs_diff(col).min(256);
+                let mut payload = Vec::with_capacity(steps * seq.len());
+                for _ in 0..steps {
+                    payload.extend_from_slice(seq);
+                }
+                self.backend.write_bytes(&payload);
+                return;
+            }
         }
 
         let sel_ty = match event.click_count {
@@ -825,19 +1387,89 @@ impl TermTab {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
+        let mode = self.backend.mode();
+        if mode.intersects(TermMode::MOUSE_MODE)
+            && !event.modifiers.shift
+            && let Some((_, _, col, row)) = self.grid_point_from_mouse(event.position)
+        {
+            self.context_menu = None;
+            self.mouse_pressed_button = Some(2);
+            self.last_mouse_cell = Some((col, row));
+            self.send_mouse_report(2, col, row, true, event.modifiers, mode);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let link = self
             .grid_point_from_mouse(event.position)
             .and_then(|(pt, _, _, _)| self.link_at_point(pt));
-        let has_selection = self
-            .backend
-            .selection_text()
-            .is_some_and(|s| !s.is_empty());
+        let has_selection = self.backend.selection_text().is_some_and(|s| !s.is_empty());
         self.context_menu = Some(ContextMenuState {
             position: event.position,
             link,
             has_selection,
         });
         cx.notify();
+    }
+
+    fn on_mouse_up_right(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.mouse_pressed_button != Some(2) {
+            return;
+        }
+        self.mouse_pressed_button = None;
+        self.last_mouse_cell = None;
+        let mode = self.backend.mode();
+        if mode.intersects(TermMode::MOUSE_MODE)
+            && let Some((_, _, col, row)) = self.grid_point_from_mouse(event.position)
+        {
+            self.send_mouse_report(2, col, row, false, event.modifiers, mode);
+        }
+    }
+
+    fn on_mouse_down_middle(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.focus_handle.focus(window, cx);
+        let mode = self.backend.mode();
+        if mode.intersects(TermMode::MOUSE_MODE)
+            && !event.modifiers.shift
+            && let Some((_, _, col, row)) = self.grid_point_from_mouse(event.position)
+        {
+            self.mouse_pressed_button = Some(1);
+            self.last_mouse_cell = Some((col, row));
+            self.send_mouse_report(1, col, row, true, event.modifiers, mode);
+            return;
+        }
+        self.paste_clipboard(cx);
+        cx.notify();
+    }
+
+    fn on_mouse_up_middle(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.mouse_pressed_button != Some(1) {
+            return;
+        }
+        self.mouse_pressed_button = None;
+        self.last_mouse_cell = None;
+        let mode = self.backend.mode();
+        if mode.intersects(TermMode::MOUSE_MODE)
+            && let Some((_, _, col, row)) = self.grid_point_from_mouse(event.position)
+        {
+            self.send_mouse_report(1, col, row, false, event.modifiers, mode);
+        }
     }
 
     fn on_mouse_move(
@@ -856,8 +1488,21 @@ impl TermTab {
         }
 
         let mode = self.backend.mode();
-        if mode.contains(TermMode::MOUSE_MOTION) && !event.modifiers.shift {
-            self.send_mouse_report(35, col, row, true, mode);
+        if !event.modifiers.shift {
+            if mode.contains(TermMode::MOUSE_DRAG)
+                && let Some(btn) = self.mouse_pressed_button
+            {
+                if self.last_mouse_cell != Some((col, row)) {
+                    self.last_mouse_cell = Some((col, row));
+                    self.send_mouse_report(btn + 32, col, row, true, event.modifiers, mode);
+                }
+            } else if mode.contains(TermMode::MOUSE_MOTION)
+                && self.last_mouse_cell != Some((col, row))
+            {
+                self.last_mouse_cell = Some((col, row));
+                let btn = self.mouse_pressed_button.map_or(35, |b| b + 32);
+                self.send_mouse_report(btn, col, row, true, event.modifiers, mode);
+            }
         }
 
         let link_mod = if cfg!(target_os = "macos") {
@@ -886,12 +1531,15 @@ impl TermTab {
             self.is_selecting = false;
             return;
         }
+        let was_pressed = self.mouse_pressed_button.take();
+        self.last_mouse_cell = None;
         let mode = self.backend.mode();
-        if mode.intersects(TermMode::MOUSE_MODE)
+        if was_pressed == Some(0)
+            && mode.intersects(TermMode::MOUSE_MODE)
             && !event.modifiers.shift
             && let Some((_, _, col, row)) = self.grid_point_from_mouse(event.position)
         {
-            self.send_mouse_report(0, col, row, false, mode);
+            self.send_mouse_report(0, col, row, false, event.modifiers, mode);
         }
     }
 
@@ -926,7 +1574,10 @@ impl TermTab {
             && let Some((_, _, col, row)) = self.grid_point_from_mouse(event.position)
         {
             let btn = if dy > 0.0 { 64 } else { 65 };
-            self.send_mouse_report(btn, col, row, true, mode);
+            let ticks = dy.abs().round().clamp(1.0, 5.0) as usize;
+            for _ in 0..ticks {
+                self.send_mouse_report(btn, col, row, true, event.modifiers, mode);
+            }
             return;
         }
         if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
@@ -955,16 +1606,17 @@ impl TermTab {
         }
     }
 
-    fn send_mouse_report(&self, button: u8, col: usize, row: usize, pressed: bool, mode: TermMode) {
-        let c = col + 1;
-        let r = row + 1;
-        if mode.contains(TermMode::SGR_MOUSE) {
-            let suffix = if pressed { 'M' } else { 'm' };
-            let seq = format!("\x1b[<{button};{c};{r}{suffix}");
-            self.backend.write_bytes(seq.as_bytes());
-        } else if pressed && c < 223 && r < 223 {
-            let seq = [27u8, b'[', b'M', button + 32, (c as u8) + 32, (r as u8) + 32];
-            self.backend.write_bytes(&seq);
+    fn send_mouse_report(
+        &self,
+        button: u8,
+        col: usize,
+        row: usize,
+        pressed: bool,
+        mods: gpui::Modifiers,
+        mode: TermMode,
+    ) {
+        if let Some(bytes) = encode_mouse_report(button, col, row, pressed, mods, mode) {
+            self.backend.write_bytes(&bytes);
         }
     }
 
@@ -1340,13 +1992,13 @@ impl TermTab {
                 ),
             )
             .child(
-                toggle_chip("search-wrap", "↻", self.settings.search_wrap).on_click(
-                    cx.listener(|this, _, _, cx| {
+                toggle_chip("search-wrap", "↻", self.settings.search_wrap).on_click(cx.listener(
+                    |this, _, _, cx| {
                         this.settings.search_wrap = !this.settings.search_wrap;
                         this.settings.save();
                         cx.notify();
-                    }),
-                ),
+                    },
+                )),
             )
             .child(
                 div()
@@ -1384,7 +2036,9 @@ impl TermTab {
                 .rounded_sm()
                 .text_xs()
                 .text_color(if enabled { fg } else { fg.opacity(0.38) })
-                .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover_bg)))
+                .when(enabled, |d| {
+                    d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                })
                 .child(label)
         };
 
@@ -1405,38 +2059,69 @@ impl TermTab {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .when_some(link, |d, uri| {
-                d.child(item("ctx-open-link", tr("Open Link"), true).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.open_link(&uri);
-                        this.context_menu = None;
-                        cx.notify();
-                    },
-                )))
+                d.child(
+                    item("ctx-open-link", tr("Open Link"), true).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.open_link(&uri);
+                            this.context_menu = None;
+                            cx.notify();
+                        },
+                    )),
+                )
                 .child(div().h(px(1.0)).my_1().bg(border))
             })
-            .child(item("ctx-new-tab", tr("New Tab"), true).on_click(cx.listener(
-                |this, _, _, cx| {
+            .child(
+                item("ctx-new-tab", tr("New Tab"), true).on_click(cx.listener(|this, _, _, cx| {
                     this.context_menu = None;
                     cx.emit(TermTabEvent::NewTab);
-                },
-            )))
-            .child(item("ctx-new-win", tr("New Window"), true).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.context_menu = None;
-                    cx.emit(TermTabEvent::NewWindow);
-                },
-            )))
+                })),
+            )
+            .child(
+                item("ctx-new-win", tr("New Window"), true).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.emit(TermTabEvent::NewWindow);
+                    },
+                )),
+            )
             .child(div().h(px(1.0)).my_1().bg(border))
-            .child(item("ctx-copy", tr("Copy"), has_selection).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    if has_selection {
-                        this.copy_selection(cx);
-                    }
-                    this.context_menu = None;
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                },
-            )))
+            .child(
+                item("ctx-split-v", "Split Vertical", true).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.emit(TermTabEvent::SplitVertical);
+                    },
+                )),
+            )
+            .child(
+                item("ctx-split-h", "Split Horizontal", true).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.emit(TermTabEvent::SplitHorizontal);
+                    },
+                )),
+            )
+            .child(
+                item("ctx-close-pane", "Close Pane", true).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.emit(TermTabEvent::ClosePane);
+                    },
+                )),
+            )
+            .child(div().h(px(1.0)).my_1().bg(border))
+            .child(
+                item("ctx-copy", tr("Copy"), has_selection).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if has_selection {
+                            this.copy_selection(cx);
+                        }
+                        this.context_menu = None;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    },
+                )),
+            )
             .child(
                 item("ctx-copy-last", tr("Copy Last Output"), has_last).on_click(cx.listener(
                     move |this, _, window, cx| {
@@ -1458,13 +2143,15 @@ impl TermTab {
                 },
             )))
             .child(div().h(px(1.0)).my_1().bg(border))
-            .child(item("ctx-select-all", tr("Select All"), true).on_click(cx.listener(
-                |this, _, window, cx| {
-                    this.select_all(cx);
-                    this.context_menu = None;
-                    this.focus_handle.focus(window, cx);
-                },
-            )))
+            .child(
+                item("ctx-select-all", tr("Select All"), true).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.select_all(cx);
+                        this.context_menu = None;
+                        this.focus_handle.focus(window, cx);
+                    },
+                )),
+            )
             .child(item("ctx-find", tr("Find…"), true).on_click(cx.listener(
                 |this, _, window, cx| {
                     this.context_menu = None;
@@ -1488,6 +2175,8 @@ impl TermTab {
             return;
         }
         self.pending_command = None;
+        self.clear_pending_draft();
+        self.last_user_input_at = Some(Instant::now());
         if self.settings.scroll_on_keystroke {
             self.backend.scroll_to_bottom();
         }
@@ -1496,7 +2185,10 @@ impl TermTab {
         cx.notify();
     }
 
-    fn ime_utf16_slice(s: &str, range_utf16: &std::ops::Range<usize>) -> (std::ops::Range<usize>, String) {
+    fn ime_utf16_slice(
+        s: &str,
+        range_utf16: &std::ops::Range<usize>,
+    ) -> (std::ops::Range<usize>, String) {
         let mut utf8_start = 0;
         let mut utf8_end = 0;
         let mut utf16_pos = 0;
@@ -1670,6 +2362,13 @@ impl Render for TermTab {
             CursorStyle::IBeam
         };
         let focused = self.focus_handle.is_focused(window);
+        if self.last_reported_focus != Some(focused) {
+            self.last_reported_focus = Some(focused);
+            if self.backend.mode().contains(TermMode::FOCUS_IN_OUT) {
+                self.backend
+                    .write_bytes(if focused { b"\x1b[I" } else { b"\x1b[O" });
+            }
+        }
         let focus_handle = self.focus_handle.clone();
         let paint_entity = entity.clone();
 
@@ -1693,14 +2392,18 @@ impl Render for TermTab {
                     .on_key_down(cx.listener(Self::on_key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down_left))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down_right))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down_middle))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up_left))
+                    .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up_right))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up_middle))
                     .on_scroll(cx.listener(Self::on_scroll_wheel))
                     .on_drop(cx.listener(Self::on_drop_paths))
                     .child(
                         canvas(
                             move |bounds, window, cx| {
-                                entity.update(cx, |this, cx| this.snapshot_frame(bounds, window, cx))
+                                entity
+                                    .update(cx, |this, cx| this.snapshot_frame(bounds, window, cx))
                             },
                             move |bounds, frame, window, cx| {
                                 window.handle_input(
@@ -1735,6 +2438,12 @@ impl Render for TermTab {
             .when_some(self.context_menu.clone(), |d, menu| {
                 d.child(self.render_context_menu(&menu, cx))
             })
+    }
+}
+
+impl Drop for TermTab {
+    fn drop(&mut self) {
+        cleanup_tab_hook_status(&self.hook_status_path);
     }
 }
 
@@ -1941,11 +2650,7 @@ fn resolve_ansi_color(color: AnsiColor, scheme: &PaletteScheme, bold_bright: boo
 }
 
 fn indexed_color(idx: u8, scheme: &PaletteScheme, bold_bright: bool) -> Hsla {
-    let adjusted = if bold_bright && idx < 8 {
-        idx + 8
-    } else {
-        idx
-    };
+    let adjusted = if bold_bright && idx < 8 { idx + 8 } else { idx };
     scheme.indexed_rgb(adjusted).to_hsla()
 }
 
@@ -1955,13 +2660,135 @@ fn is_allowed_uri(uri: &str) -> bool {
         || lower.starts_with("https://")
         || lower.starts_with("ftp://")
         || lower.starts_with("mailto:")
+        || lower.starts_with("file://")
+}
+
+pub(crate) fn encode_mouse_report(
+    button: u8,
+    col: usize,
+    row: usize,
+    pressed: bool,
+    mods: gpui::Modifiers,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    let mut cb = button;
+    if mods.shift {
+        cb |= 4;
+    }
+    if mods.alt {
+        cb |= 8;
+    }
+    if mods.control {
+        cb |= 16;
+    }
+    let c = col + 1;
+    let r = row + 1;
+
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let suffix = if pressed { 'M' } else { 'm' };
+        return Some(format!("\x1b[<{cb};{c};{r}{suffix}").into_bytes());
+    }
+
+    let btn_code = if pressed { cb } else { (cb & !0x03) | 3 };
+    if mode.contains(TermMode::UTF8_MOUSE) {
+        if c > 2015 || r > 2015 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(b"\x1b[M");
+        for code in [btn_code as u32 + 32, c as u32 + 32, r as u32 + 32] {
+            let ch = char::from_u32(code)?;
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+        return Some(out);
+    }
+
+    if c < 223 && r < 223 {
+        Some(vec![
+            27u8,
+            b'[',
+            b'M',
+            btn_code.saturating_add(32),
+            (c as u8) + 32,
+            (r as u8) + 32,
+        ])
+    } else {
+        None
+    }
+}
+
+fn strip_line_col_suffix(token: &str) -> Option<&str> {
+    let before_frag = token.split('#').next().unwrap_or(token);
+    let mut base = before_frag;
+    for _ in 0..2 {
+        let Some((prefix, tail)) = base.rsplit_once(':') else {
+            break;
+        };
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && !prefix.is_empty() {
+            base = prefix;
+        } else {
+            break;
+        }
+    }
+    (base != token).then_some(base)
+}
+
+pub(crate) fn extract_local_file_link(
+    row_str: &str,
+    target_byte: usize,
+    cwd: &Path,
+) -> Option<String> {
+    if target_byte >= row_str.len() {
+        return None;
+    }
+    let is_delim = |ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | '`'
+            )
+    };
+    let start = row_str[..=target_byte]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| is_delim(*ch))
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+    let end = row_str[target_byte..]
+        .char_indices()
+        .find(|(_, ch)| is_delim(*ch))
+        .map_or(row_str.len(), |(idx, _)| target_byte + idx);
+    if start >= end || target_byte < start || target_byte >= end {
+        return None;
+    }
+
+    let raw_token = row_str[start..end].trim_matches(|ch| matches!(ch, '.' | ':'));
+    if raw_token.is_empty() || !(raw_token.contains('/') || raw_token.starts_with("~/")) {
+        return None;
+    }
+
+    let candidate_raw = strip_line_col_suffix(raw_token)
+        .or_else(|| raw_token.split('#').next())
+        .unwrap_or(raw_token);
+    let resolved = if let Some(rest) = candidate_raw.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else {
+        let p = Path::new(candidate_raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        }
+    };
+    resolved
+        .exists()
+        .then(|| format!("file://{}", resolved.display()))
 }
 
 fn encode_keystroke(ks: &gpui::Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let mods = &ks.modifiers;
-    let mod_param =
-        1 + (mods.shift as u8) + ((mods.alt as u8) * 2) + ((mods.control as u8) * 4);
+    let mod_param = 1 + (mods.shift as u8) + ((mods.alt as u8) * 2) + ((mods.control as u8) * 4);
 
     let key = ks.key.as_str();
 
@@ -2101,4 +2928,257 @@ fn encode_keystroke(ks: &gpui::Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     };
 
     Some(seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_activity_transitions_and_hook_precedence() {
+        assert_eq!(AgentActivity::Idle.tab_subtitle(), "Ocioso");
+        assert_eq!(AgentActivity::Done.tab_subtitle(), "done");
+        assert_eq!(AgentActivity::Working.tab_subtitle(), "working");
+        assert_eq!(AgentActivity::Waiting.tab_subtitle(), "waiting");
+        assert_eq!(AgentActivity::Error.tab_subtitle(), "error");
+
+        assert_eq!(
+            classify_agent_activity(
+                None,
+                SessionKind::Idle,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            AgentActivity::Idle
+        );
+        assert_eq!(
+            classify_agent_activity(
+                None,
+                SessionKind::Idle,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false
+            ),
+            AgentActivity::Done
+        );
+        assert_eq!(
+            classify_agent_activity(
+                None,
+                SessionKind::Active,
+                true,
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            AgentActivity::Working
+        );
+        assert_eq!(
+            classify_agent_activity(
+                None,
+                SessionKind::Active,
+                false,
+                true,
+                false,
+                true,
+                false,
+                false
+            ),
+            AgentActivity::Working
+        );
+        assert_eq!(
+            classify_agent_activity(
+                None,
+                SessionKind::Active,
+                false,
+                false,
+                false,
+                true,
+                true,
+                true
+            ),
+            AgentActivity::Waiting
+        );
+        assert_eq!(
+            classify_agent_activity(
+                None,
+                SessionKind::Active,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            AgentActivity::Done
+        );
+
+        // Hook `Done` and `Error` stay persisted even when shell returns to Idle.
+        assert_eq!(
+            classify_agent_activity(
+                Some(AgentActivity::Done),
+                SessionKind::Idle,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            AgentActivity::Done
+        );
+        assert_eq!(
+            classify_agent_activity(
+                Some(AgentActivity::Error),
+                SessionKind::Idle,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            AgentActivity::Error
+        );
+        // Hook `Working` yields to heuristic if process exited back to Idle shell.
+        assert_eq!(
+            classify_agent_activity(
+                Some(AgentActivity::Working),
+                SessionKind::Idle,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            AgentActivity::Idle
+        );
+        // Hook overrides heuristic while active.
+        assert_eq!(
+            classify_agent_activity(
+                Some(AgentActivity::Waiting),
+                SessionKind::Active,
+                true,
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            AgentActivity::Waiting
+        );
+    }
+
+    #[test]
+    fn approval_prompt_detector_matches_common_agent_cues() {
+        assert!(text_looks_like_approval_prompt("Allow tool bash? [y/N]"));
+        assert!(text_looks_like_approval_prompt("Do you want to proceed?"));
+        assert!(text_looks_like_approval_prompt(
+            "Approve permission for file edit"
+        ));
+        assert!(!text_looks_like_approval_prompt(
+            "Compiling velocitty v2.0.0..."
+        ));
+    }
+
+    #[test]
+    fn extract_ai_osc_title_keeps_inferred_topic_and_filters_noise() {
+        let cwd = "/Users/me/Projects/Workspace/Infra-Hub";
+        assert_eq!(
+            extract_ai_osc_title("✳ Container SSH host para Podman", cwd),
+            Some("Container SSH host para Podman".to_string())
+        );
+        assert_eq!(
+            extract_ai_osc_title("⠋ Fix auth retry", cwd),
+            Some("Fix auth retry".to_string())
+        );
+        assert_eq!(extract_ai_osc_title("~/Projects/Workspace", cwd), None);
+        assert_eq!(extract_ai_osc_title("Claude Code", cwd), None);
+        assert_eq!(extract_ai_osc_title("agy", cwd), None);
+        assert_eq!(extract_ai_osc_title("-zsh", cwd), None);
+        assert_eq!(extract_ai_osc_title("Infra-Hub", cwd), None);
+    }
+
+    #[test]
+    fn mouse_report_encoding_supports_sgr_utf8_normal_and_modifiers() {
+        let none = gpui::Modifiers::default();
+        let shift_alt = gpui::Modifiers {
+            shift: true,
+            alt: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            encode_mouse_report(
+                0,
+                4,
+                9,
+                true,
+                none,
+                TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE
+            ),
+            Some(b"\x1b[<0;5;10M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_report(
+                2,
+                4,
+                9,
+                false,
+                shift_alt,
+                TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE
+            ),
+            Some(b"\x1b[<14;5;10m".to_vec())
+        );
+        // Legacy Normal release encodes button 3 regardless of pressed button 0/2
+        assert_eq!(
+            encode_mouse_report(0, 0, 0, false, none, TermMode::MOUSE_REPORT_CLICK),
+            Some(vec![27, b'[', b'M', 35, 33, 33])
+        );
+        // UTF-8 mouse encoding handles columns > 95 without overflow
+        let utf8 = encode_mouse_report(
+            0,
+            120,
+            10,
+            true,
+            none,
+            TermMode::MOUSE_REPORT_CLICK | TermMode::UTF8_MOUSE,
+        )
+        .unwrap();
+        assert!(utf8.starts_with(b"\x1b[M"));
+        assert!(utf8.len() > 6);
+    }
+
+    #[test]
+    fn allowed_uri_and_local_file_link_extraction() {
+        assert!(is_allowed_uri("file:///Users/me/foo.rs#L10"));
+        assert!(is_allowed_uri("https://github.com/org/repo"));
+        assert!(!is_allowed_uri("javascript:alert(1)"));
+
+        let dir = std::env::temp_dir().join(format!("velocitty-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let file = dir.join("src/window.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let line = "see (src/window.rs:42:7) or missing/no_such_file.rs";
+        let target_ok = line.find("window.rs").unwrap();
+        assert_eq!(
+            extract_local_file_link(line, target_ok, &dir),
+            Some(format!("file://{}", file.display()))
+        );
+        let target_missing = line.find("no_such_file").unwrap();
+        assert_eq!(extract_local_file_link(line, target_missing, &dir), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

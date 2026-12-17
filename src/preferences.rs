@@ -1,6 +1,6 @@
 use gpui::{
-    Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, SharedString,
-    Window, WindowAppearance, div, font, prelude::*, px, rgb, svg,
+    Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, SharedString, Window,
+    WindowAppearance, div, font, prelude::*, px, rgb, svg,
 };
 
 use crate::app_state::{AppState, notify_all_windows_settings};
@@ -370,8 +370,8 @@ impl PreferencesWindow {
                         cx,
                         |delta, cx| {
                             let s = &mut cx.global_mut::<AppState>().settings;
-                            s.default_columns = (s.default_columns as i32 + delta * 4)
-                                .clamp(20, 400) as u16;
+                            s.default_columns =
+                                (s.default_columns as i32 + delta * 4).clamp(20, 400) as u16;
                             notify_all_windows_settings(cx);
                         },
                     ))
@@ -461,7 +461,9 @@ impl PreferencesWindow {
                     .child(switch_row(
                         "highlight-running",
                         tr("Highlight Running Commands"),
-                        Some(tr("Color the tab and the headerbar while a command is running")),
+                        Some(tr(
+                            "Color the tab and the headerbar while a command is running",
+                        )),
                         settings.highlight_running,
                         fg,
                         muted,
@@ -476,7 +478,9 @@ impl PreferencesWindow {
                     .child(switch_row(
                         "highlight-sessions",
                         tr("Highlight Remote and Admin Sessions"),
-                        Some(tr("Color the tab and the headerbar for remote and admin sessions")),
+                        Some(tr(
+                            "Color the tab and the headerbar for remote and admin sessions",
+                        )),
                         settings.highlight_sessions,
                         fg,
                         muted,
@@ -595,9 +599,10 @@ impl PreferencesWindow {
                             cx,
                             |delta, cx| {
                                 let s = &mut cx.global_mut::<AppState>().settings;
-                                s.scrollback_lines =
-                                    (s.scrollback_lines as i64 + delta as i64 * 1000)
-                                        .clamp(0, 1_000_000) as usize;
+                                s.scrollback_lines = (s.scrollback_lines as i64
+                                    + delta as i64 * 1000)
+                                    .clamp(0, 1_000_000)
+                                    as usize;
                                 notify_all_windows_settings(cx);
                             },
                         ))
@@ -845,56 +850,51 @@ impl Render for PreferencesWindow {
                                 .child(tr("Preferences")),
                         )
                     })
-                    .child(
-                        div()
-                            .px_2p5()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .children(nav_items.into_iter().map(|(tab, icon, label)| {
-                                let active = self.active_tab == tab;
-                                div()
-                                    .id(("prefs-nav", tab as usize))
-                                    .px_2p5()
-                                    .h(px(30.0))
-                                    .rounded(px(7.0))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .text_sm()
-                                    .bg(if active {
-                                        active_bg
+                    .child(div().px_2p5().flex().flex_col().gap_0p5().children(
+                        nav_items.into_iter().map(|(tab, icon, label)| {
+                            let active = self.active_tab == tab;
+                            div()
+                                .id(("prefs-nav", tab as usize))
+                                .px_2p5()
+                                .h(px(30.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .text_sm()
+                                .bg(if active {
+                                    active_bg
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(move |s| {
+                                    if active {
+                                        s.bg(active_bg)
                                     } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(move |s| {
-                                        if active {
-                                            s.bg(active_bg)
-                                        } else {
-                                            s.bg(hover_bg)
-                                        }
-                                    })
-                                    .text_color(if active { fg } else { fg.opacity(0.78) })
-                                    .font_weight(if active {
-                                        gpui::FontWeight::MEDIUM
-                                    } else {
-                                        gpui::FontWeight::NORMAL
-                                    })
-                                    .child(
-                                        svg()
-                                            .path(icon)
-                                            .size(px(15.0))
-                                            .flex_shrink_0()
-                                            .text_color(if active { fg } else { muted }),
-                                    )
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.active_tab = tab;
-                                        cx.notify();
-                                    }))
-                            })),
-                    ),
+                                        s.bg(hover_bg)
+                                    }
+                                })
+                                .text_color(if active { fg } else { fg.opacity(0.78) })
+                                .font_weight(if active {
+                                    gpui::FontWeight::MEDIUM
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .child(
+                                    svg()
+                                        .path(icon)
+                                        .size(px(15.0))
+                                        .flex_shrink_0()
+                                        .text_color(if active { fg } else { muted }),
+                                )
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.active_tab = tab;
+                                    cx.notify();
+                                }))
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -905,7 +905,11 @@ impl Render for PreferencesWindow {
                     .flex_col()
                     .child(
                         div()
-                            .h(px(if cfg!(target_os = "macos") { 46.0 } else { 48.0 }))
+                            .h(px(if cfg!(target_os = "macos") {
+                                46.0
+                            } else {
+                                48.0
+                            }))
                             .px_6()
                             .flex()
                             .items_center()
@@ -1201,7 +1205,13 @@ fn switch_row(
                 .flex()
                 .items_center()
                 .when(value, |d| d.justify_end())
-                .child(div().w(px(18.0)).h(px(18.0)).rounded_full().bg(gpui::white()))
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded_full()
+                        .bg(gpui::white()),
+                )
                 .on_click(cx.listener(move |_, _, _, cx| {
                     on_toggle(!value, cx);
                 })),
@@ -1343,11 +1353,7 @@ fn render_palette_card(
         .rounded_lg()
         .cursor_pointer()
         .border_2()
-        .border_color(if selected {
-            accent
-        } else {
-            fg.opacity(0.10)
-        })
+        .border_color(if selected { accent } else { fg.opacity(0.10) })
         .hover(|s| s.border_color(accent.opacity(0.6)))
         .flex()
         .flex_col()
@@ -1416,22 +1422,16 @@ fn render_palette_card(
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .children((0..8).map(|i| {
-                                    div().w(px(12.0)).h(px(12.0)).bg(scheme.ansi[i].to_hsla())
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .children((8..16).map(|i| {
-                                    div().w(px(12.0)).h(px(12.0)).bg(scheme.ansi[i].to_hsla())
-                                })),
-                        ),
+                        .child(div().flex().gap_1().children(
+                            (0..8).map(|i| {
+                                div().w(px(12.0)).h(px(12.0)).bg(scheme.ansi[i].to_hsla())
+                            }),
+                        ))
+                        .child(div().flex().gap_1().children(
+                            (8..16).map(|i| {
+                                div().w(px(12.0)).h(px(12.0)).bg(scheme.ansi[i].to_hsla())
+                            }),
+                        )),
                 ),
         )
         .child(

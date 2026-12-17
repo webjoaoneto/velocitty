@@ -87,7 +87,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            palette: "Espresso".to_string(),
+            palette: "iTerm2".to_string(),
             color_scheme: ColorScheme::Dark,
             launch_action: LaunchAction::Window,
             window_folders: 1,
@@ -97,12 +97,12 @@ impl Default for Settings {
             highlight_sessions: true,
             use_system_font: false,
             font_family: default_monospace_family().to_string(),
-            font_size: 16.0,
+            font_size: 12.0,
             line_spacing: 1.0,
             column_spacing: 1.0,
             bold_is_bright: true,
             cursor_shape: CursorShape::Block,
-            cursor_blink: CursorBlink::System,
+            cursor_blink: CursorBlink::Off,
             default_columns: 96,
             default_rows: 28,
             zoom: 1.0,
@@ -191,7 +191,7 @@ impl Settings {
 
 pub fn default_monospace_family() -> &'static str {
     if cfg!(target_os = "macos") {
-        "Menlo"
+        "Monaco"
     } else if cfg!(target_os = "windows") {
         "Consolas"
     } else {
@@ -200,7 +200,11 @@ pub fn default_monospace_family() -> &'static str {
 }
 
 pub fn default_font_size() -> f32 {
-    if cfg!(target_os = "macos") { 13.0 } else { 11.0 }
+    if cfg!(target_os = "macos") {
+        12.0
+    } else {
+        11.0
+    }
 }
 
 pub fn project_dirs() -> Option<ProjectDirs> {
@@ -289,10 +293,15 @@ mod tests {
     }
 
     #[test]
-    fn defaults_disable_system_font_with_size_16() {
+    fn defaults_match_iterm2_monaco_12() {
         let s = Settings::default();
         assert!(!s.use_system_font);
-        assert_eq!(s.font_size, 16.0);
-        assert_eq!(s.effective_font_size(), 16.0);
+        assert_eq!(s.palette, "iTerm2");
+        assert_eq!(s.font_size, 12.0);
+        assert_eq!(s.effective_font_size(), 12.0);
+        assert_eq!(s.cursor_blink, CursorBlink::Off);
+        if cfg!(target_os = "macos") {
+            assert_eq!(s.font_family, "Monaco");
+        }
     }
 }
