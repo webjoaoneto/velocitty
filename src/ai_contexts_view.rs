@@ -19,9 +19,10 @@ use crate::app_state::AppState;
 use crate::config::home_dir;
 use crate::palette::{CustomColor, PaletteScheme, RgbColor};
 use crate::shell::format_with_tilde;
-use crate::terminal_view::AgentActivity;
+use crate::terminal_view::{AgentActivity, AiContextTabInit};
 use crate::text_input::TextInput;
 use crate::window::{ContextMenuTarget, ResizeDrag, TermWindow};
+use crate::workspace_sessions::{WorkspaceSessionRecord, normalize_subtopic};
 
 pub struct NewContextModalState {
     pub root_index: usize,
@@ -52,9 +53,12 @@ pub struct DocDrawerState {
 struct SidebarSessionItem {
     tab_idx: usize,
     tab_id: u64,
+    workspace_session_id: Option<String>,
     title: String,
     color: CustomColor,
     pinned: bool,
+    subtopic: Option<String>,
+    agent_profile: Option<AgentProfile>,
     activity: AgentActivity,
     pane_count: usize,
     context_id: Option<String>,
@@ -76,6 +80,7 @@ pub struct AiContextsPanelState {
     pub is_scanning: bool,
     pub skills_section_open: bool,
     pub collapsed_contexts: HashSet<String>,
+    pub collapsed_subtopics: HashSet<String>,
     pub collapsed_skill_groups: HashSet<SkillScope>,
     pub notice: Option<String>,
     pub context_search: gpui::Entity<TextInput>,
@@ -158,9 +163,14 @@ impl AiContextsPanelState {
                     let weak = weak.clone();
                     move |text, _, _, cx| {
                         let text = text.to_string();
-                        let _ = weak.update(cx, |this, cx| {
-                            this.ai_panel.new_root_text = text;
-                            this.add_ai_context_root(cx);
+                        let weak = weak.clone();
+                        // Defer out of TextInput's update borrow so add_ai_context_root
+                        // never double-leases `new_root_input`.
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.ai_panel.new_root_text = text;
+                                this.add_ai_context_root(cx);
+                            });
                         });
                     }
                 })
@@ -185,6 +195,7 @@ impl AiContextsPanelState {
             is_scanning: false,
             skills_section_open: true,
             collapsed_contexts: HashSet::new(),
+            collapsed_subtopics: HashSet::new(),
             collapsed_skill_groups: HashSet::new(),
             notice,
             context_search,
@@ -466,11 +477,18 @@ impl TermWindow {
 
     pub fn select_ai_agent(&mut self, agent: AgentProfile, cx: &mut Context<Self>) {
         self.ai_panel.selected_agent = agent;
-        let state = cx.global_mut::<AppState>();
-        if state.cli_agent_override.is_none() {
+        cx.notify();
+    }
+
+    pub fn set_default_ai_agent(&mut self, agent: AgentProfile, cx: &mut Context<Self>) {
+        self.ai_panel.selected_agent = agent;
+        {
+            let state = cx.global_mut::<AppState>();
+            state.cli_agent_override = None;
             state.ai_context_config.selected_agent_profile = agent;
             state.ai_context_config.save();
         }
+        crate::app_state::notify_all_windows_workspace_sessions(cx);
         cx.notify();
     }
 
@@ -588,9 +606,11 @@ impl TermWindow {
                 t.ai_osc_title = None;
                 t.hook_prompt_title = None;
                 t.custom_color = Some(spec.color);
+                t.agent_profile = Some(agent);
                 t.recompute_titles(cx);
                 t.inject_ai_command(&spec.command, spec.submit, draft, cx);
             });
+            self.sync_all_context_tabs_to_workspace_history(cx);
             self.focus_active_terminal(window, cx);
             self.update_window_title(window, cx);
             if changed_ctx {
@@ -601,14 +621,22 @@ impl TermWindow {
         }
 
         let cwd_str = spec.cwd.to_string_lossy().into_owned();
-        self.open_ai_context_tab_in_window(
-            spec.context_id,
-            spec.title,
-            Some(spec.color),
+        self.open_ai_context_tab_with_init(
+            AiContextTabInit {
+                context_id: spec.context_id,
+                title: Some(spec.title),
+                color: Some(spec.color),
+                command: Some(spec.command),
+                submit: spec.submit,
+                draft: spec.draft,
+                workspace_session_id: None,
+                agent_profile: Some(agent),
+                agent_session_id: None,
+                subtopic: None,
+                pinned: false,
+                custom_title: None,
+            },
             &cwd_str,
-            Some(spec.command),
-            spec.submit,
-            spec.draft,
             window,
             cx,
         );
@@ -747,8 +775,26 @@ impl TermWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.launch_context_agent_with_subtopic(context, sub_cwd, agent, None, window, cx);
+    }
+
+    pub fn launch_context_agent_with_subtopic(
+        &mut self,
+        context: &DiscoveredContext,
+        sub_cwd: Option<&Path>,
+        agent: Option<AgentProfile>,
+        subtopic: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.ai_panel.selected_context_id = Some(context.id.clone());
         self.ai_panel.collapsed_contexts.remove(&context.id);
+        let clean_subtopic = normalize_subtopic(subtopic.as_deref());
+        if let Some(topic) = clean_subtopic.as_deref() {
+            self.ai_panel
+                .collapsed_subtopics
+                .remove(&subtopic_collapse_key(&context.id, topic));
+        }
         let target = sub_cwd.unwrap_or(context.path.as_path());
         let cwd_str = target.to_string_lossy().into_owned();
         let title = if let Some(sub) = sub_cwd {
@@ -761,14 +807,22 @@ impl TermWindow {
             context.name.clone()
         };
         let cmd = agent.map(build_agent_bare_command);
-        self.open_ai_context_tab_in_window(
-            context.id.clone(),
-            title,
-            Some(context.color),
+        self.open_ai_context_tab_with_init(
+            AiContextTabInit {
+                context_id: context.id.clone(),
+                title: Some(title),
+                color: Some(context.color),
+                command: cmd,
+                submit: true,
+                draft: None,
+                workspace_session_id: None,
+                agent_profile: agent,
+                agent_session_id: None,
+                subtopic: clean_subtopic,
+                pinned: false,
+                custom_title: None,
+            },
             &cwd_str,
-            cmd,
-            true,
-            None,
             window,
             cx,
         );
@@ -945,11 +999,19 @@ impl TermWindow {
             cx.notify();
             return;
         }
-        let path_str = expanded.to_string_lossy().into_owned();
-        let hub_mode = self.ai_panel.new_root_hub_mode || detect_hub_mode(&expanded);
+        let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+        let path_str = canonical.to_string_lossy().into_owned();
+        let hub_mode = self.ai_panel.new_root_hub_mode || detect_hub_mode(&canonical);
         {
             let cfg = &mut cx.global_mut::<AppState>().ai_context_config;
-            if !cfg.roots.iter().any(|r| r.path == path_str) {
+            if let Some(existing) = cfg.roots.iter_mut().find(|r| {
+                std::fs::canonicalize(Path::new(&r.path)).unwrap_or_else(|_| PathBuf::from(&r.path))
+                    == canonical
+            }) {
+                existing.enabled = true;
+                existing.hub_mode |= hub_mode;
+                cfg.save();
+            } else {
                 cfg.roots.push(ContextRoot {
                     path: path_str,
                     hub_mode,
@@ -958,11 +1020,17 @@ impl TermWindow {
                 cfg.save();
             }
         }
+        self.ai_panel.notice = None;
         self.ai_panel.new_root_text.clear();
-        self.ai_panel.new_root_input.update(cx, |input, cx| {
-            input.set_text("", cx);
+        let input = self.ai_panel.new_root_input.clone();
+        cx.defer(move |cx| {
+            input.update(cx, |input, cx| {
+                input.set_text("", cx);
+            });
         });
+        self.on_ai_contexts_updated(cx);
         crate::app_state::notify_all_windows_ai_contexts(cx);
+        cx.notify();
     }
 
     pub fn handle_ai_modal_key(
@@ -1097,15 +1165,31 @@ impl TermWindow {
                 SidebarSessionItem {
                     tab_idx,
                     tab_id: tab.id,
+                    workspace_session_id: tab.workspace_session_id.clone(),
                     title: tab.title.clone(),
                     color,
                     pinned: tab.pinned,
+                    subtopic: tab.subtopic.clone(),
+                    agent_profile: tab.agent_profile,
                     activity: self.tab_aggregated_activity(entity, cx),
                     pane_count: self.pane_count_for_tab(tab.id),
                     context_id: tab.ai_context_id.clone(),
                     context_name: ctx_meta.map(|(n, _)| n),
                 }
             })
+            .collect();
+
+        let live_ws_ids: HashSet<String> = all_sessions
+            .iter()
+            .filter_map(|s| s.workspace_session_id.clone())
+            .collect();
+        let dormant_sessions: Vec<WorkspaceSessionRecord> = cx
+            .global::<AppState>()
+            .workspace_sessions
+            .sessions
+            .iter()
+            .filter(|rec| !live_ws_ids.contains(&rec.id))
+            .cloned()
             .collect();
 
         let working_total = all_sessions
@@ -1139,8 +1223,11 @@ impl TermWindow {
                     base_ids.contains(&ctx.id)
                         || all_sessions.iter().any(|s| {
                             s.context_id.as_deref() == Some(ctx.id.as_str())
-                                && s.title.to_ascii_lowercase().contains(&q_lower)
+                                && matches_live_session(s, &q_lower)
                         })
+                        || dormant_sessions
+                            .iter()
+                            .any(|r| r.context_id == ctx.id && matches_dormant_session(r, &q_lower))
                 })
                 .collect()
         };
@@ -1148,8 +1235,7 @@ impl TermWindow {
         let mut general_sessions: Vec<SidebarSessionItem> = all_sessions
             .iter()
             .filter(|s| {
-                s.context_id.is_none()
-                    && (q_lower.is_empty() || s.title.to_ascii_lowercase().contains(&q_lower))
+                s.context_id.is_none() && (q_lower.is_empty() || matches_live_session(s, &q_lower))
             })
             .cloned()
             .collect();
@@ -1287,39 +1373,82 @@ impl TermWindow {
                             ),
                     )
                     .child(
-                        div()
-                            .p_0p5()
-                            .rounded_md()
-                            .bg(fg.opacity(0.06))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .children(AgentProfile::PRIMARY_SKILL_AGENTS.iter().map(|agent| {
-                                let agent = *agent;
-                                let active = selected_agent == agent;
-                                let installed = self.ai_panel.available_agents.is_available(agent);
-                                div()
-                                    .id(SharedString::from(format!("sidebar-agent-{}", agent.id())))
-                                    .debug_selector(move || format!("sidebar-agent-{}", agent.id()))
-                                    .flex_1()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .text_center()
-                                    .bg(chip_bg(fg, active, accent))
-                                    .hover(|s| s.bg(fg.opacity(0.18)))
-                                    .text_size(px(10.0))
-                                    .font_weight(if active {
-                                        gpui::FontWeight::BOLD
-                                    } else {
-                                        gpui::FontWeight::MEDIUM
-                                    })
-                                    .text_color(if installed || active { fg } else { muted })
-                                    .child(agent.label())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_ai_agent(agent, cx);
-                                    }))
-                            })),
+                        {
+                            let default_agent = cx.global::<AppState>().effective_agent_profile();
+                            div()
+                                .p_0p5()
+                                .rounded_md()
+                                .bg(fg.opacity(0.06))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children(AgentProfile::PRIMARY_SKILL_AGENTS.iter().map(|agent| {
+                                    let agent = *agent;
+                                    let active = selected_agent == agent;
+                                    let is_default = default_agent == agent;
+                                    let installed =
+                                        self.ai_panel.available_agents.is_available(agent);
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "sidebar-agent-{}",
+                                            agent.id()
+                                        )))
+                                        .debug_selector(move || {
+                                            format!("sidebar-agent-{}", agent.id())
+                                        })
+                                        .flex_1()
+                                        .py_0p5()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(chip_bg(fg, active, accent))
+                                        .hover(|s| s.bg(fg.opacity(0.18)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_0p5()
+                                        .text_size(px(10.0))
+                                        .font_weight(if active {
+                                            gpui::FontWeight::BOLD
+                                        } else {
+                                            gpui::FontWeight::MEDIUM
+                                        })
+                                        .text_color(if installed || active { fg } else { muted })
+                                        .child(agent.label())
+                                        .when(is_default, |d| {
+                                            d.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "sidebar-agent-default-{}",
+                                                        agent.id()
+                                                    )))
+                                                    .debug_selector(move || {
+                                                        format!(
+                                                            "sidebar-agent-default-{}",
+                                                            agent.id()
+                                                        )
+                                                    })
+                                                    .text_size(px(8.5))
+                                                    .text_color(waiting_col)
+                                                    .child("★"),
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_ai_agent(agent, cx);
+                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    if ev.click_count >= 2 {
+                                                        cx.stop_propagation();
+                                                        this.set_default_ai_agent(agent, cx);
+                                                    }
+                                                },
+                                            ),
+                                        )
+                                }))
+                        },
                     )
                     .child(self.ai_panel.context_search.clone())
                     .when_some(self.ai_panel.notice.as_ref(), |d, note| {
@@ -1679,12 +1808,26 @@ impl TermWindow {
                                 s.context_id.as_deref() == Some(ctx.id.as_str())
                                     && (q_lower.is_empty()
                                         || base_ids.contains(&ctx.id)
-                                        || s.title.to_ascii_lowercase().contains(&q_lower))
+                                        || matches_live_session(s, &q_lower))
                             })
                             .cloned()
                             .collect();
                         ctx_sessions.sort_by_key(|s| (!s.pinned, s.tab_idx));
+
+                        let mut ctx_dormant: Vec<WorkspaceSessionRecord> = dormant_sessions
+                            .iter()
+                            .filter(|r| {
+                                r.context_id == ctx.id
+                                    && (q_lower.is_empty()
+                                        || base_ids.contains(&ctx.id)
+                                        || matches_dormant_session(r, &q_lower))
+                            })
+                            .cloned()
+                            .collect();
+                        ctx_dormant.sort_by_key(|r| (!r.pinned, std::cmp::Reverse(r.last_active_at_ms)));
+
                         let tab_count = ctx_sessions.len();
+                        let dormant_count = ctx_dormant.len();
                         let has_error = ctx_sessions
                             .iter()
                             .any(|s| s.activity == AgentActivity::Error);
@@ -1697,9 +1840,24 @@ impl TermWindow {
                         let has_done = ctx_sessions
                             .iter()
                             .any(|s| s.activity == AgentActivity::Done);
-                        let has_children = is_selected || tab_count > 0;
+                        let has_children = is_selected || tab_count > 0 || dormant_count > 0;
                         let is_expanded =
                             has_children && !self.ai_panel.collapsed_contexts.contains(&ctx.id);
+                        let count_badge = if tab_count > 0 && dormant_count > 0 {
+                            Some(format!("{tab_count}·○{dormant_count}"))
+                        } else if tab_count > 0 {
+                            Some(format!("{tab_count}"))
+                        } else if dormant_count > 0 {
+                            Some(format!("○{dormant_count}"))
+                        } else {
+                            None
+                        };
+                        let subtopic_buckets = if is_expanded && (tab_count > 0 || dormant_count > 0)
+                        {
+                            group_sessions_by_subtopic(ctx_sessions, ctx_dormant)
+                        } else {
+                            Vec::new()
+                        };
 
                         div()
                             .id(SharedString::from(format!("ctx-card-{}", ctx.id)))
@@ -1829,16 +1987,20 @@ impl TermWindow {
                                             )
                                         },
                                     )
-                                    .when(tab_count > 0, |d| {
+                                    .when_some(count_badge, |d, badge| {
                                         d.child(
                                             div()
                                                 .px_1p5()
                                                 .rounded_full()
-                                                .bg(swatch.opacity(0.24))
+                                                .bg(swatch.opacity(if tab_count > 0 {
+                                                    0.24
+                                                } else {
+                                                    0.12
+                                                }))
                                                 .text_size(px(9.5))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(fg)
-                                                .child(format!("{tab_count}")),
+                                                .text_color(if tab_count > 0 { fg } else { muted })
+                                                .child(badge),
                                         )
                                     })
                                     .child(
@@ -1891,7 +2053,7 @@ impl TermWindow {
                                             })),
                                     ),
                             )
-                            .when(is_expanded && !ctx_sessions.is_empty(), |d| {
+                            .when(is_expanded && !subtopic_buckets.is_empty(), |d| {
                                 d.child(
                                     div()
                                         .ml_3()
@@ -1902,16 +2064,192 @@ impl TermWindow {
                                         .flex()
                                         .flex_col()
                                         .gap_0p5()
-                                        .children(ctx_sessions.into_iter().map(|item| {
-                                            self.render_sidebar_session_row(
-                                                item,
-                                                active_tab_id,
-                                                done_col,
-                                                working_col,
-                                                waiting_col,
-                                                error_col,
-                                                cx,
-                                            )
+                                        .children(subtopic_buckets.into_iter().map(|bucket| {
+                                            if let Some(topic_label) = bucket.label {
+                                                let key = subtopic_collapse_key(&ctx.id, &topic_label);
+                                                let key_click = key.clone();
+                                                let slug = subtopic_dom_slug(&topic_label);
+                                                let collapsed = self
+                                                    .ai_panel
+                                                    .collapsed_subtopics
+                                                    .contains(&key);
+                                                let item_count =
+                                                    bucket.live.len() + bucket.dormant.len();
+                                                let ctx_topic = ctx.clone();
+                                                let topic_for_launch = topic_label.clone();
+                                                let hdr_id =
+                                                    format!("subtopic-hdr-{}-{slug}", ctx.id);
+                                                let plus_id =
+                                                    format!("subtopic-plus-{}-{slug}", ctx.id);
+                                                let hdr_dbg = hdr_id.clone();
+                                                let plus_dbg = plus_id.clone();
+
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .mt_0p5()
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(hdr_id))
+                                                            .debug_selector(move || hdr_dbg.clone())
+                                                            .px_1()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(fg.opacity(0.08)))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if !this
+                                                                        .ai_panel
+                                                                        .collapsed_subtopics
+                                                                        .remove(&key_click)
+                                                                    {
+                                                                        this.ai_panel
+                                                                            .collapsed_subtopics
+                                                                            .insert(key_click.clone());
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .w(px(9.0))
+                                                                    .text_size(px(9.0))
+                                                                    .text_color(muted)
+                                                                    .child(if collapsed {
+                                                                        "▸"
+                                                                    } else {
+                                                                        "▾"
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(9.5))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(swatch.opacity(0.9))
+                                                                    .child("#"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(fg.opacity(0.84))
+                                                                    .truncate()
+                                                                    .child(topic_label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_1()
+                                                                    .rounded_sm()
+                                                                    .bg(fg.opacity(0.08))
+                                                                    .text_size(px(8.5))
+                                                                    .text_color(muted)
+                                                                    .child(format!("{item_count}")),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(plus_id))
+                                                                    .debug_selector(move || {
+                                                                        plus_dbg.clone()
+                                                                    })
+                                                                    .px_1()
+                                                                    .rounded_sm()
+                                                                    .hover(|s| s.bg(fg.opacity(0.18)))
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(muted)
+                                                                    .child("+")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            cx.stop_propagation();
+                                                                            let agent = this
+                                                                                .ai_panel
+                                                                                .selected_agent;
+                                                                            this.launch_context_agent_with_subtopic(
+                                                                                &ctx_topic,
+                                                                                None,
+                                                                                Some(agent),
+                                                                                Some(topic_for_launch.clone()),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .when(!collapsed, |sub| {
+                                                        sub.child(
+                                                            div()
+                                                                .ml_2p5()
+                                                                .pl_1()
+                                                                .border_l_1()
+                                                                .border_color(border)
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap_0p5()
+                                                                .children(
+                                                                    bucket.live.into_iter().map(
+                                                                        |item| {
+                                                                            self.render_sidebar_session_row(
+                                                                                item,
+                                                                                active_tab_id,
+                                                                                done_col,
+                                                                                working_col,
+                                                                                waiting_col,
+                                                                                error_col,
+                                                                                cx,
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .children(
+                                                                    bucket.dormant.into_iter().map(
+                                                                        |rec| {
+                                                                            self.render_saved_session_row(
+                                                                                rec,
+                                                                                waiting_col,
+                                                                                cx,
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .children(bucket.live.into_iter().map(|item| {
+                                                        self.render_sidebar_session_row(
+                                                            item,
+                                                            active_tab_id,
+                                                            done_col,
+                                                            working_col,
+                                                            waiting_col,
+                                                            error_col,
+                                                            cx,
+                                                        )
+                                                    }))
+                                                    .children(bucket.dormant.into_iter().map(|rec| {
+                                                        self.render_saved_session_row(
+                                                            rec,
+                                                            waiting_col,
+                                                            cx,
+                                                        )
+                                                    }))
+                                                    .into_any_element()
+                                            }
                                         })),
                                 )
                             })
@@ -2465,6 +2803,170 @@ impl TermWindow {
             .into_any_element()
     }
 
+    fn render_saved_session_row(
+        &self,
+        rec: WorkspaceSessionRecord,
+        waiting_col: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let fg = self.scheme.foreground.to_hsla();
+        let muted = fg.opacity(0.56);
+        let ctx_color = rec
+            .parsed_color()
+            .or_else(|| {
+                self.ai_panel
+                    .catalog
+                    .contexts
+                    .iter()
+                    .find(|c| c.id == rec.context_id)
+                    .map(|c| c.color)
+            })
+            .unwrap_or(CustomColor::Blue);
+        let swatch = self.scheme.custom_color(ctx_color).0.to_hsla();
+        let rec_id = rec.id.clone();
+        let id_click = rec_id.clone();
+        let id_menu = rec_id.clone();
+        let id_resume = rec_id.clone();
+        let id_pin = rec_id.clone();
+        let id_edit = rec_id.clone();
+        let id_del = rec_id.clone();
+        let dbg_row = rec_id.clone();
+        let dbg_resume = rec_id.clone();
+        let dbg_pin = rec_id.clone();
+        let dbg_edit = rec_id.clone();
+        let dbg_del = rec_id.clone();
+        let title = rec.display_title().to_string();
+        let agent_label = rec.agent_profile.map(|a| a.id());
+        let pinned = rec.pinned;
+
+        div()
+            .id(SharedString::from(format!("sidebar-saved-{rec_id}")))
+            .debug_selector(move || format!("sidebar-saved-{dbg_row}"))
+            .px_1p5()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|s| s.bg(fg.opacity(0.08)))
+            .flex()
+            .items_center()
+            .gap_1()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.resume_workspace_session(id_click.clone(), false, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_context_menu(
+                        ContextMenuTarget::SavedSession {
+                            session_id: id_menu.clone(),
+                        },
+                        ev.position,
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                div()
+                    .w(px(3.0))
+                    .h(px(14.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(swatch.opacity(0.42)),
+            )
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .text_color(muted)
+                    .flex_shrink_0()
+                    .child("○"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(fg.opacity(0.76))
+                    .truncate()
+                    .child(title),
+            )
+            .when_some(agent_label, |d, lbl| {
+                d.child(
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(fg.opacity(0.08))
+                        .text_size(px(8.5))
+                        .text_color(muted)
+                        .child(lbl),
+                )
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("sidebar-saved-resume-{rec_id}")))
+                    .debug_selector(move || format!("sidebar-saved-resume-{dbg_resume}"))
+                    .px_0p5()
+                    .rounded_sm()
+                    .hover(|s| s.bg(fg.opacity(0.18)))
+                    .text_size(px(9.0))
+                    .text_color(muted)
+                    .child("▶")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.resume_workspace_session(id_resume.clone(), false, window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("sidebar-saved-pin-{rec_id}")))
+                    .debug_selector(move || format!("sidebar-saved-pin-{dbg_pin}"))
+                    .px_0p5()
+                    .rounded_sm()
+                    .hover(|s| s.bg(fg.opacity(0.18)))
+                    .text_size(px(10.0))
+                    .text_color(if pinned { waiting_col } else { muted })
+                    .child(if pinned { "★" } else { "☆" })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.global_mut::<AppState>()
+                            .workspace_sessions
+                            .toggle_pin(&id_pin);
+                        crate::app_state::notify_all_windows_workspace_sessions(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("sidebar-saved-edit-{rec_id}")))
+                    .debug_selector(move || format!("sidebar-saved-edit-{dbg_edit}"))
+                    .px_0p5()
+                    .rounded_sm()
+                    .hover(|s| s.bg(fg.opacity(0.18)))
+                    .text_size(px(10.0))
+                    .text_color(muted)
+                    .child("✎")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_customize_for_saved_session(id_edit.clone(), window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("sidebar-saved-delete-{rec_id}")))
+                    .debug_selector(move || format!("sidebar-saved-delete-{dbg_del}"))
+                    .px_1()
+                    .rounded_sm()
+                    .hover(|s| s.bg(fg.opacity(0.18)))
+                    .text_size(px(10.0))
+                    .text_color(muted)
+                    .child("×")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.delete_workspace_session(id_del.clone(), window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     pub fn render_empty_context_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = self.scheme.background.to_hsla();
         let card_bg = self.scheme.overview_bg.to_hsla();
@@ -2512,6 +3014,21 @@ impl TermWindow {
                 )
                 .into_any_element();
         };
+
+        let live_ws_ids: HashSet<String> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.read(cx).workspace_session_id.clone())
+            .collect();
+        let dormant_for_ctx: Vec<WorkspaceSessionRecord> = cx
+            .global::<AppState>()
+            .workspace_sessions
+            .sessions
+            .iter()
+            .filter(|rec| rec.context_id == ctx.id && !live_ws_ids.contains(&rec.id))
+            .take(6)
+            .cloned()
+            .collect();
 
         let ctx_shell = ctx.clone();
         let ctx_finder = ctx.clone();
@@ -2667,6 +3184,126 @@ impl TermWindow {
                                     ),
                             ),
                     )
+                    .when(!dormant_for_ctx.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .p_4()
+                                .rounded_lg()
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(border)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(muted)
+                                        .child(format!(
+                                            "SAVED CONVERSATIONS ({})",
+                                            dormant_for_ctx.len()
+                                        )),
+                                )
+                                .children(dormant_for_ctx.into_iter().map(|rec| {
+                                    let rec_id = rec.id.clone();
+                                    let id_resume = rec_id.clone();
+                                    let id_del = rec_id.clone();
+                                    let title = rec.display_title().to_string();
+                                    let subtopic = rec.subtopic.clone();
+                                    let agent = rec.agent_profile.map(|a| a.label());
+                                    div()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(fg.opacity(0.05))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(fg)
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .when_some(subtopic, |r, topic| {
+                                            r.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(accent.opacity(0.18))
+                                                    .text_size(px(10.0))
+                                                    .text_color(fg)
+                                                    .child(format!("#{topic}")),
+                                            )
+                                        })
+                                        .when_some(agent, |r, a| {
+                                            r.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(fg.opacity(0.08))
+                                                    .text_size(px(10.0))
+                                                    .text_color(muted)
+                                                    .child(a),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "empty-resume-{rec_id}"
+                                                )))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .bg(accent.opacity(0.24))
+                                                .hover(|s| s.bg(accent.opacity(0.36)))
+                                                .text_xs()
+                                                .text_color(fg)
+                                                .child("▶ Resume")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.resume_workspace_session(
+                                                            id_resume.clone(),
+                                                            false,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "empty-delete-saved-{rec_id}"
+                                                )))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(fg.opacity(0.16)))
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("×")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.delete_workspace_session(
+                                                            id_del.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .p_4()
@@ -3493,6 +4130,110 @@ impl TermWindow {
     }
 }
 
+fn subtopic_collapse_key(context_id: &str, topic: &str) -> String {
+    format!("{context_id}::{}", topic.trim().to_ascii_lowercase())
+}
+
+fn subtopic_dom_slug(topic: &str) -> String {
+    let mut slug = String::with_capacity(topic.len());
+    let mut prev_dash = false;
+    for ch in topic.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "topic".to_string()
+    } else {
+        slug
+    }
+}
+
+fn matches_live_session(s: &SidebarSessionItem, q_lower: &str) -> bool {
+    s.title.to_ascii_lowercase().contains(q_lower)
+        || s.subtopic
+            .as_deref()
+            .is_some_and(|t| t.to_ascii_lowercase().contains(q_lower))
+        || s.agent_profile
+            .is_some_and(|a| a.label().to_ascii_lowercase().contains(q_lower))
+}
+
+fn matches_dormant_session(rec: &WorkspaceSessionRecord, q_lower: &str) -> bool {
+    rec.display_title().to_ascii_lowercase().contains(q_lower)
+        || rec
+            .subtopic
+            .as_deref()
+            .is_some_and(|t| t.to_ascii_lowercase().contains(q_lower))
+        || rec
+            .agent_profile
+            .is_some_and(|a| a.label().to_ascii_lowercase().contains(q_lower))
+}
+
+struct SubtopicBucket {
+    label: Option<String>,
+    live: Vec<SidebarSessionItem>,
+    dormant: Vec<WorkspaceSessionRecord>,
+}
+
+fn group_sessions_by_subtopic(
+    live: Vec<SidebarSessionItem>,
+    dormant: Vec<WorkspaceSessionRecord>,
+) -> Vec<SubtopicBucket> {
+    use std::collections::HashMap;
+
+    let mut ungrouped = SubtopicBucket {
+        label: None,
+        live: Vec::new(),
+        dormant: Vec::new(),
+    };
+    let mut by_key: HashMap<String, SubtopicBucket> = HashMap::new();
+
+    for item in live {
+        if let Some(topic) = normalize_subtopic(item.subtopic.as_deref()) {
+            let key = topic.to_ascii_lowercase();
+            let entry = by_key.entry(key).or_insert_with(|| SubtopicBucket {
+                label: Some(topic),
+                live: Vec::new(),
+                dormant: Vec::new(),
+            });
+            entry.live.push(item);
+        } else {
+            ungrouped.live.push(item);
+        }
+    }
+
+    for rec in dormant {
+        if let Some(topic) = normalize_subtopic(rec.subtopic.as_deref()) {
+            let key = topic.to_ascii_lowercase();
+            let entry = by_key.entry(key).or_insert_with(|| SubtopicBucket {
+                label: Some(topic),
+                live: Vec::new(),
+                dormant: Vec::new(),
+            });
+            entry.dormant.push(rec);
+        } else {
+            ungrouped.dormant.push(rec);
+        }
+    }
+
+    let mut named: Vec<SubtopicBucket> = by_key.into_values().collect();
+    named.sort_by_key(|b| b.label.as_deref().unwrap_or_default().to_ascii_lowercase());
+
+    let mut out = Vec::new();
+    if !ungrouped.live.is_empty() || !ungrouped.dormant.is_empty() {
+        out.push(ungrouped);
+    }
+    out.extend(named);
+    out
+}
+
 #[cfg(test)]
 mod e2e_tests {
     use super::*;
@@ -4295,6 +5036,402 @@ mod e2e_tests {
                 );
             })
             .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn workspace_sessions_persist_across_close_group_by_subtopic_resume_and_delete(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let dir = temp_e2e_dir("workspace-sessions");
+        let root = dir.join("Workspace");
+        let hub_dir = root.join("Cloud-Hub");
+        fs::create_dir_all(&hub_dir).unwrap();
+
+        cx.update(|cx| {
+            let mut state = AppState::new();
+            state.settings.shell = "/bin/sh".to_string();
+            state.ai_context_config.roots = vec![ContextRoot {
+                path: root.to_string_lossy().into_owned(),
+                hub_mode: true,
+                enabled: true,
+            }];
+            state.ai_context_config.sidebar_open = true;
+            state.custom_tabs.entries.clear();
+            cx.set_global(state);
+            register_keybindings(cx);
+        });
+
+        let window = cx.add_window(|window, cx| {
+            let mut win = TermWindow::new(1, window, cx);
+            win.open_initial_tab(
+                None,
+                Some(dir.to_string_lossy().into_owned()),
+                None,
+                window,
+                cx,
+            );
+            win
+        });
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        vcx.run_until_parked();
+
+        let (ctx_id, ctx_path) = window
+            .read_with(&vcx, |win, _| {
+                let ctx = win
+                    .ai_panel
+                    .catalog
+                    .contexts
+                    .iter()
+                    .find(|c| c.name == "Cloud-Hub")
+                    .expect("Cloud-Hub discovered");
+                (ctx.id.clone(), ctx.path.to_string_lossy().into_owned())
+            })
+            .unwrap();
+
+        // 1. Open two AI sessions inside Cloud-Hub under distinct subtopics.
+        let (k8s_ws_id, oidc_ws_id) = window
+            .update(&mut vcx, |win, window, cx| {
+                win.open_ai_context_tab_with_init(
+                    AiContextTabInit {
+                        context_id: ctx_id.clone(),
+                        title: Some("Ingress Debug".to_string()),
+                        color: Some(CustomColor::Blue),
+                        command: None,
+                        submit: false,
+                        draft: None,
+                        workspace_session_id: None,
+                        agent_profile: Some(AgentProfile::Claude),
+                        agent_session_id: Some("claude-sess-k8s-42".to_string()),
+                        subtopic: Some("  Kubernetes  ".to_string()),
+                        pinned: false,
+                        custom_title: Some("Ingress Debug".to_string()),
+                    },
+                    &ctx_path,
+                    window,
+                    cx,
+                );
+                let k8s_ws_id = win
+                    .visible_current_tab(cx)
+                    .and_then(|t| t.read(cx).workspace_session_id.clone())
+                    .expect("k8s workspace session id");
+
+                win.open_ai_context_tab_with_init(
+                    AiContextTabInit {
+                        context_id: ctx_id.clone(),
+                        title: Some("OIDC Flow".to_string()),
+                        color: Some(CustomColor::Green),
+                        command: None,
+                        submit: false,
+                        draft: None,
+                        workspace_session_id: None,
+                        agent_profile: Some(AgentProfile::Claude),
+                        agent_session_id: Some("claude-sess-oidc-99".to_string()),
+                        subtopic: Some("Auth".to_string()),
+                        pinned: false,
+                        custom_title: Some("OIDC Flow".to_string()),
+                    },
+                    &ctx_path,
+                    window,
+                    cx,
+                );
+                let oidc_ws_id = win
+                    .visible_current_tab(cx)
+                    .and_then(|t| t.read(cx).workspace_session_id.clone())
+                    .expect("oidc workspace session id");
+
+                (k8s_ws_id, oidc_ws_id)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+
+        // Both sessions must be persisted in AppState.workspace_sessions with normalized subtopics.
+        vcx.read(|cx| {
+            let store = &cx.global::<AppState>().workspace_sessions;
+            let k8s = store.get(&k8s_ws_id).expect("k8s persisted");
+            assert_eq!(k8s.subtopic.as_deref(), Some("Kubernetes"));
+            assert_eq!(k8s.agent_session_id.as_deref(), Some("claude-sess-k8s-42"));
+            let oidc = store.get(&oidc_ws_id).expect("oidc persisted");
+            assert_eq!(oidc.subtopic.as_deref(), Some("Auth"));
+        });
+
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        assert!(
+            vcx.debug_bounds(leak(format!("subtopic-hdr-{ctx_id}-kubernetes")))
+                .is_some()
+        );
+        assert!(
+            vcx.debug_bounds(leak(format!("subtopic-hdr-{ctx_id}-auth")))
+                .is_some()
+        );
+
+        // 2. End (close) the Kubernetes live tab and verify history persists as dormant row.
+        window
+            .update(&mut vcx, |win, window, cx| {
+                let idx = win
+                    .tabs
+                    .iter()
+                    .position(|t| t.read(cx).workspace_session_id.as_deref() == Some(&k8s_ws_id))
+                    .expect("k8s live tab index");
+                win.finalize_close_tab(idx, window, cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+
+        window
+            .read_with(&vcx, |win, cx| {
+                assert!(
+                    win.tabs
+                        .iter()
+                        .all(|t| t.read(cx).workspace_session_id.as_deref() != Some(&k8s_ws_id)),
+                    "k8s tab must be closed"
+                );
+            })
+            .unwrap();
+        assert!(
+            vcx.debug_bounds(leak(format!("sidebar-saved-{k8s_ws_id}")))
+                .is_some(),
+            "dormant saved session row must remain visible under its Hub/subtopic"
+        );
+
+        // 3. Reorganize OIDC session into Kubernetes subtopic.
+        window
+            .update(&mut vcx, |win, _, cx| {
+                let tab_id = win
+                    .tabs
+                    .iter()
+                    .find(|t| t.read(cx).workspace_session_id.as_deref() == Some(&oidc_ws_id))
+                    .expect("oidc live tab")
+                    .read(cx)
+                    .id;
+                win.set_session_subtopic(Some(tab_id), None, Some("Kubernetes".to_string()), cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let oidc = cx
+                .global::<AppState>()
+                .workspace_sessions
+                .get(&oidc_ws_id)
+                .expect("oidc record still stored");
+            assert_eq!(oidc.subtopic.as_deref(), Some("Kubernetes"));
+        });
+
+        // 4. Resume the dormant Kubernetes session in one action.
+        window
+            .update(&mut vcx, |win, window, cx| {
+                win.resume_workspace_session(k8s_ws_id.clone(), false, window, cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        window
+            .read_with(&vcx, |win, cx| {
+                let active = win.visible_current_tab(cx).expect("resumed tab active");
+                let tab = active.read(cx);
+                assert_eq!(
+                    tab.workspace_session_id.as_deref(),
+                    Some(k8s_ws_id.as_str())
+                );
+                assert_eq!(tab.subtopic.as_deref(), Some("Kubernetes"));
+                assert_eq!(tab.agent_profile, Some(AgentProfile::Claude));
+                assert_eq!(tab.agent_session_id.as_deref(), Some("claude-sess-k8s-42"));
+            })
+            .unwrap();
+
+        // 5. Permanently delete the session from workspace history.
+        window
+            .update(&mut vcx, |win, window, cx| {
+                win.delete_workspace_session(k8s_ws_id.clone(), window, cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            assert!(
+                cx.global::<AppState>()
+                    .workspace_sessions
+                    .get(&k8s_ws_id)
+                    .is_none(),
+                "deleted workspace session must be removed from persistent store"
+            );
+        });
+        window
+            .read_with(&vcx, |win, cx| {
+                assert!(
+                    win.tabs
+                        .iter()
+                        .all(|t| t.read(cx).workspace_session_id.as_deref() != Some(&k8s_ws_id)),
+                    "permanently deleted session must also close its live tab"
+                );
+            })
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn add_root_via_enter_does_not_crash_and_persists_normalized_path(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let dir = temp_e2e_dir("add-root-enter");
+        let projects = dir.join("Projects");
+        let hub = projects.join("Backend-Hub");
+        fs::create_dir_all(&hub).unwrap();
+        let expected_canonical = fs::canonicalize(&projects).unwrap();
+
+        cx.update(|cx| {
+            let mut state = AppState::new();
+            state.settings.shell = "/bin/sh".to_string();
+            state.ai_context_config.roots.clear();
+            state.ai_context_config.sidebar_open = true;
+            state.custom_tabs.entries.clear();
+            cx.set_global(state);
+            register_keybindings(cx);
+        });
+
+        let window = cx.add_window(|window, cx| {
+            let mut win = TermWindow::new(1, window, cx);
+            win.open_initial_tab(
+                None,
+                Some(dir.to_string_lossy().into_owned()),
+                None,
+                window,
+                cx,
+            );
+            win
+        });
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        // Focus `new_root_input`, submit path with trailing `/` via Enter, and verify no double-lease panic.
+        window
+            .update(&mut vcx, |win, window, cx| {
+                win.ai_panel.roots_popover_open = true;
+                let fh = win.ai_panel.new_root_input.read(cx).focus_handle.clone();
+                fh.focus(window, cx);
+                cx.notify();
+            })
+            .unwrap();
+        vcx.run_until_parked();
+
+        let with_trailing = format!("{}/", projects.display());
+        vcx.simulate_input(&with_trailing);
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.run_until_parked();
+
+        vcx.read(|cx| {
+            let roots = &cx.global::<AppState>().ai_context_config.roots;
+            assert_eq!(roots.len(), 1);
+            assert_eq!(
+                roots[0].path,
+                expected_canonical.to_string_lossy().as_ref(),
+                "submitted root path must be canonicalized without trailing slash"
+            );
+            assert!(roots[0].enabled);
+            assert!(roots[0].hub_mode);
+        });
+
+        window
+            .read_with(&vcx, |win, cx| {
+                assert_eq!(win.ai_panel.new_root_input.read(cx).text, "");
+                assert!(
+                    win.ai_panel
+                        .catalog
+                        .contexts
+                        .iter()
+                        .any(|c| c.name == "Backend-Hub"),
+                    "catalog must rescan and discover hubs under the newly added root"
+                );
+            })
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn double_click_agent_sets_default_and_shows_default_icon(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = temp_e2e_dir("double-click-default-agent");
+
+        cx.update(|cx| {
+            let mut state = AppState::new();
+            state.settings.shell = "/bin/sh".to_string();
+            state.ai_context_config.roots.clear();
+            state.ai_context_config.selected_agent_profile = AgentProfile::Agy;
+            state.ai_context_config.sidebar_open = true;
+            state.custom_tabs.entries.clear();
+            cx.set_global(state);
+            register_keybindings(cx);
+        });
+
+        let window = cx.add_window(|window, cx| {
+            let mut win = TermWindow::new(1, window, cx);
+            win.open_initial_tab(
+                None,
+                Some(dir.to_string_lossy().into_owned()),
+                None,
+                window,
+                cx,
+            );
+            win
+        });
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        assert!(vcx.debug_bounds("sidebar-agent-default-agy").is_some());
+        assert!(vcx.debug_bounds("sidebar-agent-default-claude").is_none());
+
+        // Single-click Claude selects it locally without changing persisted default.
+        let claude_center = vcx
+            .debug_bounds("sidebar-agent-claude")
+            .expect("claude pill")
+            .center();
+        vcx.simulate_click(claude_center, gpui::Modifiers::none());
+        vcx.run_until_parked();
+
+        window
+            .read_with(&vcx, |win, _| {
+                assert_eq!(win.ai_panel.selected_agent, AgentProfile::Claude);
+            })
+            .unwrap();
+        vcx.read(|cx| {
+            assert_eq!(
+                cx.global::<AppState>()
+                    .ai_context_config
+                    .selected_agent_profile,
+                AgentProfile::Agy
+            );
+        });
+        assert!(vcx.debug_bounds("sidebar-agent-default-agy").is_some());
+
+        // Double-click Claude promotes it to persisted default agent and moves the star icon.
+        vcx.simulate_event(gpui::MouseDownEvent {
+            position: claude_center,
+            modifiers: gpui::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        vcx.simulate_mouse_up(claude_center, MouseButton::Left, gpui::Modifiers::none());
+        vcx.run_until_parked();
+
+        vcx.read(|cx| {
+            assert_eq!(
+                cx.global::<AppState>()
+                    .ai_context_config
+                    .selected_agent_profile,
+                AgentProfile::Claude
+            );
+        });
+        assert!(vcx.debug_bounds("sidebar-agent-default-claude").is_some());
+        assert!(vcx.debug_bounds("sidebar-agent-default-agy").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

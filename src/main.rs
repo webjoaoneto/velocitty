@@ -15,6 +15,7 @@ mod terminal_backend;
 mod terminal_view;
 mod text_input;
 mod window;
+mod workspace_sessions;
 
 use std::path::PathBuf;
 

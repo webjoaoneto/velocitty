@@ -30,6 +30,10 @@ pub struct HookStatusPayload {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_hint: Option<String>,
 }
 
 pub fn status_file_for_tab(tab_id: u64) -> PathBuf {
@@ -153,6 +157,49 @@ fn extract_prompt_text(payload: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+pub fn extract_session_id(payload: &Value) -> Option<String> {
+    let raw = payload
+        .get("session_id")
+        .or_else(|| payload.get("sessionId"))
+        .or_else(|| payload.get("conversation_id"))
+        .or_else(|| payload.get("conversationId"))
+        .and_then(Value::as_str)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 128
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn infer_agent_hint(event_name: &str, payload: Option<&Value>) -> Option<String> {
+    if let Some(p) = payload
+        && let Some(tp) = p
+            .get("transcript_path")
+            .or_else(|| p.get("transcriptPath"))
+            .and_then(Value::as_str)
+    {
+        let lower_tp = tp.to_ascii_lowercase();
+        if lower_tp.contains(".claude") {
+            return Some("claude".to_string());
+        }
+        if lower_tp.contains(".agents") {
+            return Some("agy".to_string());
+        }
+        if lower_tp.contains(".copilot") {
+            return Some("copilot".to_string());
+        }
+    }
+    match event_name.trim().to_ascii_lowercase().as_str() {
+        "preinvocation" | "postinvocation" => Some("agy".to_string()),
+        "userpromptsubmitted" | "agentstop" | "sessionend" => Some("copilot".to_string()),
+        "userpromptsubmit" | "permissionrequest" | "stopfailure" => Some("claude".to_string()),
+        _ => None,
+    }
+}
+
 pub fn summarize_prompt_title(raw: &str) -> Option<String> {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = collapsed.to_ascii_lowercase();
@@ -193,7 +240,10 @@ pub fn run_agent_hook_cli(args: &[String]) -> i32 {
     let parsed = read_stdin_json();
     let event_name = extract_event_name(parsed.as_ref(), args.get(2).map(String::as_str));
     if let Some(state) = map_event_to_state(event_name, parsed.as_ref()) {
-        let existing_title = read_tab_hook_status(status_path).and_then(|p| p.prompt_title);
+        let prev = read_tab_hook_status(status_path);
+        let existing_title = prev.as_ref().and_then(|p| p.prompt_title.clone());
+        let existing_session_id = prev.as_ref().and_then(|p| p.session_id.clone());
+        let existing_agent_hint = prev.as_ref().and_then(|p| p.agent_hint.clone());
         let lower_event = event_name.trim().to_ascii_lowercase();
         let prompt_title = if lower_event == "sessionstart" {
             None
@@ -210,11 +260,18 @@ pub fn run_agent_hook_cli(args: &[String]) -> i32 {
         } else {
             None
         };
+        let session_id = parsed
+            .as_ref()
+            .and_then(extract_session_id)
+            .or(existing_session_id);
+        let agent_hint = infer_agent_hint(event_name, parsed.as_ref()).or(existing_agent_hint);
         let payload = HookStatusPayload {
             state,
             event: event_name.to_string(),
             updated_at_ms: now_ms(),
             prompt_title,
+            session_id,
+            agent_hint,
         };
         let _ = atomic_write_json_pid(status_path, &payload);
     }
@@ -623,19 +680,50 @@ mod tests {
             event: "Stop".to_string(),
             updated_at_ms: 123_456,
             prompt_title: Some("Container SSH host para Podman".to_string()),
+            session_id: Some("sess-xyz-123".to_string()),
+            agent_hint: Some("claude".to_string()),
         };
         atomic_write_json_pid(&path, &payload).expect("write status");
         assert_eq!(read_tab_hook_status(&path), Some(payload));
         cleanup_tab_hook_status(&path);
         assert!(!path.exists());
 
-        // Legacy payload without `prompt_title` still deserializes cleanly.
+        // Legacy payload without `prompt_title` / `session_id` still deserializes cleanly.
         let legacy: HookStatusPayload =
             serde_json::from_str(r#"{"state":"working","event":"PreToolUse","updated_at_ms":1}"#)
                 .expect("legacy payload");
         assert_eq!(legacy.prompt_title, None);
+        assert_eq!(legacy.session_id, None);
+        assert_eq!(legacy.agent_hint, None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_payload_extracts_session_id_and_agent_hint() {
+        let claude_json = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "550e8400-e29b-41d4-a716-446655440000",
+            "transcript_path": "/Users/dev/.claude/projects/foo/550e8400.jsonl"
+        });
+        assert_eq!(
+            extract_session_id(&claude_json).as_deref(),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert_eq!(
+            infer_agent_hint("UserPromptSubmit", Some(&claude_json)).as_deref(),
+            Some("claude")
+        );
+
+        let agy_json = json!({ "conversationId": "conv-99" });
+        assert_eq!(extract_session_id(&agy_json).as_deref(), Some("conv-99"));
+        assert_eq!(
+            infer_agent_hint("PreInvocation", Some(&agy_json)).as_deref(),
+            Some("agy")
+        );
+
+        let bad_json = json!({ "session_id": "bad\nid" });
+        assert_eq!(extract_session_id(&bad_json), None);
     }
 
     #[test]

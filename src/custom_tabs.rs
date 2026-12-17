@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{atomic_write_json, state_dir};
+use crate::config::atomic_write_json;
+#[cfg(not(test))]
+use crate::config::state_dir;
 use crate::palette::CustomColor;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,8 +56,18 @@ pub struct CustomTabsStore {
 }
 
 impl CustomTabsStore {
+    #[cfg(not(test))]
     pub fn load() -> Self {
         Self::load_from(state_dir().join("tabs.json"))
+    }
+
+    #[cfg(test)]
+    pub fn load() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_id: 1,
+            path: PathBuf::new(),
+        }
     }
 
     pub fn load_from(path: PathBuf) -> Self {
@@ -95,6 +107,9 @@ impl CustomTabsStore {
     }
 
     pub fn save(&self) {
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
         let raw: Vec<RawTabEntry> = self
             .entries
             .iter()

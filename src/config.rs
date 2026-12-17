@@ -123,6 +123,7 @@ impl Default for Settings {
 }
 
 impl Settings {
+    #[cfg(not(test))]
     pub fn load() -> Self {
         let path = settings_file();
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -133,11 +134,21 @@ impl Settings {
         settings
     }
 
+    #[cfg(test)]
+    pub fn load() -> Self {
+        let _ = settings_file();
+        Self::default()
+    }
+
+    #[cfg(not(test))]
     pub fn save(&self) {
         let mut copy = self.clone();
         copy.clamp();
         let _ = atomic_write_json(&settings_file(), &copy);
     }
+
+    #[cfg(test)]
+    pub fn save(&self) {}
 
     pub fn clamp(&mut self) {
         self.window_folders = self.window_folders.min(3);

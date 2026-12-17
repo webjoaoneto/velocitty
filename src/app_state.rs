@@ -13,6 +13,7 @@ use crate::palette::{Palette, PaletteScheme, load_all_palettes, resolve_palette}
 use crate::split_pane::TabSplitState;
 use crate::terminal_view::TermTab;
 use crate::window::TermWindow;
+use crate::workspace_sessions::WorkspaceSessionsStore;
 
 actions!(
     velocitty,
@@ -80,6 +81,7 @@ pub struct AppState {
     pub settings: Settings,
     pub palettes: Vec<Palette>,
     pub custom_tabs: CustomTabsStore,
+    pub workspace_sessions: WorkspaceSessionsStore,
     pub ai_context_config: ContextConfig,
     pub cli_contexts_roots: Vec<PathBuf>,
     pub cli_context_query: Option<String>,
@@ -102,6 +104,7 @@ impl AppState {
             settings: Settings::load(),
             palettes: load_all_palettes(),
             custom_tabs: CustomTabsStore::load(),
+            workspace_sessions: WorkspaceSessionsStore::load(),
             ai_context_config: ContextConfig::load(),
             cli_contexts_roots: Vec::new(),
             cli_context_query: None,
@@ -229,6 +232,19 @@ pub fn notify_all_windows_ai_contexts(cx: &mut App) {
             let _ = weak.update(cx, |win, cx| {
                 win.on_ai_contexts_updated(cx);
             });
+        }
+    });
+}
+
+pub fn notify_all_windows_workspace_sessions(cx: &mut App) {
+    cx.defer(|cx| {
+        let weak_windows = {
+            let state = cx.global_mut::<AppState>();
+            state.prune_windows();
+            state.windows.clone()
+        };
+        for weak in weak_windows {
+            let _ = weak.update(cx, |_, cx| cx.notify());
         }
     });
 }

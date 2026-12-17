@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 use gpui::{
@@ -21,10 +22,11 @@ use crate::app_state::{
     SwitchTab2, SwitchTab3, SwitchTab4, SwitchTab5, SwitchTab6, SwitchTab7, SwitchTab8, SwitchTab9,
     SwitchTab10, ToggleContextSidebar, ToggleCustomTabs, ToggleFullscreen, ToggleMainMenu,
     ToggleOverview, ZoomIn, ZoomOut, ZoomReset, notify_all_windows_custom_tabs,
-    notify_all_windows_settings, open_about_window, open_preferences_window, open_shortcuts_window,
-    reattach_tab_to_main_window, spawn_detached_tty_window, spawn_new_window,
+    notify_all_windows_settings, notify_all_windows_workspace_sessions, open_about_window,
+    open_preferences_window, open_shortcuts_window, reattach_tab_to_main_window,
+    spawn_detached_tty_window, spawn_new_window,
 };
-use crate::config::ColorScheme;
+use crate::config::{ColorScheme, home_dir};
 use crate::custom_tabs::CustomTabEntry;
 use crate::i18n::tr;
 use crate::palette::{CustomColor, PaletteScheme};
@@ -32,6 +34,10 @@ use crate::shell::{SessionKind, existing_directory, format_with_tilde};
 use crate::split_pane::{PaneDirection, SplitAxis, SplitNode, TabSplitState};
 use crate::terminal_view::{AgentActivity, AiContextTabInit, TermTab, TermTabEvent};
 use crate::text_input::TextInput;
+use crate::workspace_sessions::{
+    WorkspaceSessionRecord, WorkspaceSessionsStore, build_resume_command, normalize_subtopic,
+    now_ms,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -44,6 +50,7 @@ pub enum ViewMode {
 pub enum ContextMenuTarget {
     Hub { context_id: String },
     Session { tab_id: u64 },
+    SavedSession { session_id: String },
     Skill { skill: DiscoveredSkill },
 }
 
@@ -84,8 +91,10 @@ struct DraggedCustomEntry {
 }
 
 pub struct CustomizeState {
-    tab_id: u64,
+    tab_id: Option<u64>,
+    workspace_session_id: Option<String>,
     name_input: Entity<TextInput>,
+    subtopic_input: Entity<TextInput>,
     command_input: Entity<TextInput>,
 }
 
@@ -110,6 +119,7 @@ pub struct TermWindow {
     pub resize_drag: Option<ResizeDrag>,
     pub canvas_drop_zone: Option<PaneDirection>,
     selected_custom_ids: HashSet<u64>,
+    deleting_tab_ids: HashSet<u64>,
     close_confirm: Option<CloseConfirm>,
     force_close: bool,
     bell_flash: bool,
@@ -168,6 +178,7 @@ impl TermWindow {
             resize_drag: None,
             canvas_drop_zone: None,
             selected_custom_ids: HashSet::new(),
+            deleting_tab_ids: HashSet::new(),
             close_confirm: None,
             force_close: false,
             bell_flash: false,
@@ -213,14 +224,22 @@ impl TermWindow {
                 let effective_cwd = found.path.to_string_lossy().into_owned();
                 let effective_title = title.clone().unwrap_or_else(|| found.name.clone());
                 let agent_cmd = cli_agent.map(build_agent_bare_command);
-                self.open_ai_context_tab_in_window(
-                    found.id,
-                    effective_title,
-                    Some(found.color),
+                self.open_ai_context_tab_with_init(
+                    AiContextTabInit {
+                        context_id: found.id,
+                        title: Some(effective_title),
+                        color: Some(found.color),
+                        command: agent_cmd,
+                        submit: true,
+                        draft: None,
+                        workspace_session_id: None,
+                        agent_profile: cli_agent,
+                        agent_session_id: None,
+                        subtopic: None,
+                        pinned: false,
+                        custom_title: None,
+                    },
                     &effective_cwd,
-                    agent_cmd,
-                    true,
-                    None,
                     window,
                     cx,
                 );
@@ -342,22 +361,35 @@ impl TermWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.spawn_tab_internal(
-            None,
-            Some(cwd),
-            None,
-            Some(AiContextTabInit {
+        self.open_ai_context_tab_with_init(
+            AiContextTabInit {
                 context_id,
                 title: Some(title),
                 color,
                 command,
                 submit,
                 draft,
-            }),
-            true,
+                workspace_session_id: None,
+                agent_profile: None,
+                agent_session_id: None,
+                subtopic: None,
+                pinned: false,
+                custom_title: None,
+            },
+            cwd,
             window,
             cx,
         );
+    }
+
+    pub fn open_ai_context_tab_with_init(
+        &mut self,
+        ai_init: AiContextTabInit,
+        cwd: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_tab_internal(None, Some(cwd), None, Some(ai_init), true, window, cx);
     }
 
     pub fn new_tab(
@@ -380,6 +412,12 @@ impl TermWindow {
                 command: None,
                 submit: true,
                 draft: None,
+                workspace_session_id: None,
+                agent_profile: None,
+                agent_session_id: None,
+                subtopic: None,
+                pinned: false,
+                custom_title: None,
             })
         } else {
             None
@@ -435,6 +473,13 @@ impl TermWindow {
             (state.alloc_tab_id(), state.settings.clone())
         };
         let scheme = self.scheme.clone();
+        let mut ai_init = ai_init;
+        if let Some(init) = ai_init.as_mut()
+            && init.workspace_session_id.is_none()
+        {
+            init.workspace_session_id = Some(WorkspaceSessionsStore::generate_id());
+        }
+        let is_context_tab = ai_init.is_some();
         let tab = cx.new(|cx| {
             TermTab::new(
                 tab_id,
@@ -460,6 +505,9 @@ impl TermWindow {
             (self.active_index + 1).min(self.tabs.len())
         };
         self.tabs.insert(insert_idx, tab);
+        if is_context_tab {
+            self.sync_tab_to_workspace_history(tab_id, cx);
+        }
         if self.view_mode != ViewMode::Overview {
             self.select_tab(insert_idx, window, cx);
         } else {
@@ -630,6 +678,12 @@ impl TermWindow {
                 command: None,
                 submit: true,
                 draft: None,
+                workspace_session_id: None,
+                agent_profile: None,
+                agent_session_id: None,
+                subtopic: None,
+                pinned: false,
+                custom_title: None,
             });
             (t.id, init)
         };
@@ -858,7 +912,7 @@ impl TermWindow {
         self.tab_subscriptions
             .retain(|(id, _)| !moved_ids.contains(id));
         if let Some(cust) = &self.customize
-            && moved_ids.contains(&cust.tab_id)
+            && cust.tab_id.is_some_and(|tid| moved_ids.contains(&tid))
         {
             self.customize = None;
         }
@@ -910,7 +964,7 @@ impl TermWindow {
         self.tab_subscriptions
             .retain(|(id, _)| !moved_ids.contains(id));
         if let Some(cust) = &self.customize
-            && moved_ids.contains(&cust.tab_id)
+            && cust.tab_id.is_some_and(|tid| moved_ids.contains(&tid))
         {
             self.customize = None;
         }
@@ -956,6 +1010,12 @@ impl TermWindow {
                     command: None,
                     submit: true,
                     draft: None,
+                    workspace_session_id: None,
+                    agent_profile: None,
+                    agent_session_id: None,
+                    subtopic: None,
+                    pinned: false,
+                    custom_title: None,
                 });
                 (
                     t.id,
@@ -1170,9 +1230,13 @@ impl TermWindow {
         };
         match event {
             TermTabEvent::TitleChanged | TermTabEvent::StateChanged => {
+                let owner_tab_id = self.tabs[owner_idx].read(cx).id;
+                if tab_id == owner_tab_id {
+                    self.sync_tab_to_workspace_history(owner_tab_id, cx);
+                }
                 if self
                     .visible_current_tab(cx)
-                    .is_some_and(|t| t.read(cx).id == self.tabs[owner_idx].read(cx).id)
+                    .is_some_and(|t| t.read(cx).id == owner_tab_id)
                 {
                     self.update_window_title(window, cx);
                 }
@@ -1299,8 +1363,241 @@ impl TermWindow {
     pub fn toggle_pin_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter().find(|t| t.read(cx).id == tab_id).cloned() {
             tab.update(cx, |t, _| t.pinned = !t.pinned);
+            self.sync_tab_to_workspace_history(tab_id, cx);
             cx.notify();
         }
+    }
+
+    pub fn sync_tab_to_workspace_history(&self, tab_id: u64, cx: &mut gpui::App) {
+        let Some(tab) = self.tabs.iter().find(|t| t.read(cx).id == tab_id) else {
+            return;
+        };
+        let t = tab.read(cx);
+        let Some(context_id) = t.ai_context_id.clone() else {
+            return;
+        };
+        let Some(ws_id) = t.workspace_session_id.clone() else {
+            return;
+        };
+        let cwd = t.current_directory().to_string_lossy().into_owned();
+        let context_path = self
+            .ai_panel
+            .catalog
+            .contexts
+            .iter()
+            .find(|c| c.id == context_id)
+            .map(|c| c.path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| cwd.clone());
+        let existing_created = cx
+            .global::<AppState>()
+            .workspace_sessions
+            .get(&ws_id)
+            .map_or_else(now_ms, |r| r.created_at_ms);
+        let record = WorkspaceSessionRecord {
+            id: ws_id,
+            context_id,
+            context_path,
+            cwd,
+            title: t.title.clone(),
+            custom_title: t.custom_title.clone(),
+            color: t.custom_color.map(|c| c.as_str().to_string()),
+            pinned: t.pinned,
+            subtopic: t.subtopic.clone(),
+            agent_profile: t.agent_profile,
+            agent_session_id: t.agent_session_id.clone(),
+            created_at_ms: existing_created,
+            last_active_at_ms: now_ms(),
+        };
+        cx.global_mut::<AppState>()
+            .workspace_sessions
+            .upsert(record);
+    }
+
+    pub fn sync_all_context_tabs_to_workspace_history(&self, cx: &mut gpui::App) {
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.read(cx).ai_context_id.is_some())
+            .map(|t| t.read(cx).id)
+            .collect();
+        for tab_id in ids {
+            self.sync_tab_to_workspace_history(tab_id, cx);
+        }
+    }
+
+    pub fn set_session_subtopic(
+        &mut self,
+        tab_id: Option<u64>,
+        session_id: Option<String>,
+        subtopic: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = normalize_subtopic(subtopic.as_deref());
+        let mut ws_id = session_id;
+        if let Some(tid) = tab_id
+            && let Some(tab) = self.tabs.iter().find(|t| t.read(cx).id == tid).cloned()
+        {
+            ws_id = tab.update(cx, |t, _| {
+                t.subtopic = normalized.clone();
+                t.workspace_session_id.clone()
+            });
+        }
+        if let Some(id) = ws_id {
+            cx.global_mut::<AppState>()
+                .workspace_sessions
+                .set_subtopic(&id, normalized);
+            notify_all_windows_workspace_sessions(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn resume_workspace_session(
+        &mut self,
+        session_id: String,
+        fork: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rec) = cx
+            .global::<AppState>()
+            .workspace_sessions
+            .get(&session_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        if !fork
+            && let Some(live_idx) = self
+                .tabs
+                .iter()
+                .position(|t| t.read(cx).workspace_session_id.as_deref() == Some(&session_id))
+        {
+            self.ai_panel.selected_context_id = Some(rec.context_id.clone());
+            self.ai_panel.collapsed_contexts.remove(&rec.context_id);
+            self.view_mode = ViewMode::Terminal;
+            self.select_tab(live_idx, window, cx);
+            return;
+        }
+
+        let target_id = if fork {
+            WorkspaceSessionsStore::generate_id()
+        } else {
+            rec.id.clone()
+        };
+        let command =
+            build_resume_command(rec.agent_profile, rec.agent_session_id.as_deref(), fork);
+        let fallback_color = self
+            .ai_panel
+            .catalog
+            .contexts
+            .iter()
+            .find(|c| c.id == rec.context_id)
+            .map(|c| c.color);
+        let color = rec.parsed_color().or(fallback_color);
+        let custom_title = if fork {
+            Some(format!("{} (branch)", rec.display_title()))
+        } else {
+            rec.custom_title.clone()
+        };
+        let cwd = if Path::new(&rec.cwd).is_dir() {
+            rec.cwd.clone()
+        } else if Path::new(&rec.context_path).is_dir() {
+            rec.context_path.clone()
+        } else {
+            home_dir().to_string_lossy().into_owned()
+        };
+
+        self.ai_panel.selected_context_id = Some(rec.context_id.clone());
+        self.ai_panel.collapsed_contexts.remove(&rec.context_id);
+        self.view_mode = ViewMode::Terminal;
+        self.open_ai_context_tab_with_init(
+            AiContextTabInit {
+                context_id: rec.context_id,
+                title: Some(rec.title),
+                color,
+                command,
+                submit: true,
+                draft: None,
+                workspace_session_id: Some(target_id),
+                agent_profile: rec.agent_profile,
+                agent_session_id: if fork { None } else { rec.agent_session_id },
+                subtopic: rec.subtopic,
+                pinned: !fork && rec.pinned,
+                custom_title,
+            },
+            &cwd,
+            window,
+            cx,
+        );
+        self.start_ai_skills_scan(cx);
+    }
+
+    pub fn delete_workspace_session(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cust) = &self.customize
+            && cust.workspace_session_id.as_deref() == Some(session_id.as_str())
+        {
+            self.customize = None;
+        }
+        let matching_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let tr = t.read(cx);
+                (tr.workspace_session_id.as_deref() == Some(session_id.as_str()))
+                    .then_some((i, tr.id))
+            })
+            .map(|(i, tid)| {
+                self.deleting_tab_ids.insert(tid);
+                i
+            })
+            .collect();
+        for idx in matching_indices.into_iter().rev() {
+            self.finalize_close_tab(idx, window, cx);
+        }
+        cx.global_mut::<AppState>()
+            .workspace_sessions
+            .remove(&session_id);
+        notify_all_windows_workspace_sessions(cx);
+        cx.notify();
+    }
+
+    pub fn delete_live_session_by_tab_id(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.tabs.iter().position(|t| t.read(cx).id == tab_id) else {
+            return;
+        };
+        let ws_id = self.tabs[idx].read(cx).workspace_session_id.clone();
+        self.deleting_tab_ids.insert(tab_id);
+        self.finalize_close_tab(idx, window, cx);
+        if let Some(id) = ws_id {
+            cx.global_mut::<AppState>().workspace_sessions.remove(&id);
+            notify_all_windows_workspace_sessions(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_saved_history_for_context(&mut self, context_id: &str, cx: &mut Context<Self>) {
+        let active_ids: HashSet<String> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.read(cx).workspace_session_id.clone())
+            .collect();
+        cx.global_mut::<AppState>()
+            .workspace_sessions
+            .remove_dormant_for_context(context_id, &active_ids);
+        notify_all_windows_workspace_sessions(cx);
+        cx.notify();
     }
 
     pub fn open_context_menu(
@@ -1363,9 +1660,18 @@ impl TermWindow {
         self.finalize_close_tab(idx, window, cx);
     }
 
-    fn finalize_close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn finalize_close_tab(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if idx >= self.tabs.len() {
             return;
+        }
+        let pre_close_tab_id = self.tabs[idx].read(cx).id;
+        if !self.deleting_tab_ids.remove(&pre_close_tab_id) {
+            self.sync_tab_to_workspace_history(pre_close_tab_id, cx);
         }
         let tab = self.tabs.remove(idx);
         let tab_id = tab.read(cx).id;
@@ -1407,7 +1713,7 @@ impl TermWindow {
         }
 
         if let Some(cust) = &self.customize
-            && cust.tab_id == tab_id
+            && cust.tab_id == Some(tab_id)
         {
             self.customize = None;
         }
@@ -1452,6 +1758,7 @@ impl TermWindow {
     }
 
     pub fn record_all_tabs(&mut self, cx: &mut Context<Self>) {
+        self.sync_all_context_tabs_to_workspace_history(cx);
         for tab in self.tabs.iter().rev() {
             let (eid, snap) = tab.update(cx, |t, _| {
                 let eid = t.custom_entry_id.take();
@@ -1561,6 +1868,7 @@ impl TermWindow {
             return;
         };
         if tab.read(cx).ai_context_id.is_some() {
+            self.sync_tab_to_workspace_history(tab_id, cx);
             return;
         }
         let (should_save, eid, snap) = tab.update(cx, |t, _| {
@@ -1585,7 +1893,7 @@ impl TermWindow {
         cx: &mut Context<Self>,
     ) {
         if let Some(existing) = &self.customize
-            && existing.tab_id == tab_id
+            && existing.tab_id == Some(tab_id)
         {
             self.customize = None;
             self.focus_active_terminal(window, cx);
@@ -1595,12 +1903,13 @@ impl TermWindow {
         let Some(tab) = self.tabs.iter().find(|t| t.read(cx).id == tab_id).cloned() else {
             return;
         };
-        let (title_val, current_title, cmd_val) = {
+        let (title_val, current_title, cmd_val, subtopic_val) = {
             let t = tab.read(cx);
             (
                 t.custom_title.clone().unwrap_or_default(),
                 t.title.clone(),
                 t.run_command.clone().unwrap_or_default(),
+                t.subtopic.clone().unwrap_or_default(),
             )
         };
         let weak = cx.weak_entity();
@@ -1637,6 +1946,42 @@ impl TermWindow {
                                 this.save_tab_customization(tab_id, cx);
                                 cx.notify();
                             }
+                        });
+                    }
+                })
+                .on_submit({
+                    let weak = weak.clone();
+                    move |_, _, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.customize = None;
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_escape({
+                    let weak = weak.clone();
+                    move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.customize = None;
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                        });
+                    }
+                })
+        });
+
+        let subtopic_input = cx.new(|cx| {
+            let mut input =
+                TextInput::new("Subtopic / theme (optional)...", cx).with_text(subtopic_val);
+            input.apply_colors(fg, bg, border, focus_border);
+            input
+                .on_change({
+                    let weak = weak.clone();
+                    move |text, _, cx| {
+                        let text = text.to_string();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.set_session_subtopic(Some(tab_id), None, Some(text), cx);
                         });
                     }
                 })
@@ -1708,8 +2053,134 @@ impl TermWindow {
         let focus = name_input.read(cx).focus_handle.clone();
         self.menu_open = false;
         self.customize = Some(CustomizeState {
-            tab_id,
+            tab_id: Some(tab_id),
+            workspace_session_id: None,
             name_input,
+            subtopic_input,
+            command_input,
+        });
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_customize_for_saved_session(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = &self.customize
+            && existing.workspace_session_id.as_deref() == Some(session_id.as_str())
+        {
+            self.customize = None;
+            self.focus_active_terminal(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(rec) = cx
+            .global::<AppState>()
+            .workspace_sessions
+            .get(&session_id)
+            .cloned()
+        else {
+            return;
+        };
+        let weak = cx.weak_entity();
+        let fg = self.scheme.titlebar_text.to_hsla();
+        let bg = self.scheme.background.to_hsla();
+        let border = self.scheme.titlebar_text.to_rgba(0.22);
+        let focus_border = self.scheme.remote.to_hsla();
+
+        let sid_name = session_id.clone();
+        let name_input = cx.new(|cx| {
+            let mut input = TextInput::new(rec.title.clone(), cx)
+                .with_text(rec.custom_title.clone().unwrap_or_default());
+            input.apply_colors(fg, bg, border, focus_border);
+            input
+                .on_change({
+                    let weak = weak.clone();
+                    move |text, _, cx| {
+                        let text = text.to_string();
+                        let sid = sid_name.clone();
+                        let _ = weak.update(cx, |_this, cx| {
+                            cx.global_mut::<AppState>().workspace_sessions.rename(
+                                &sid,
+                                Some(text),
+                                None,
+                            );
+                            notify_all_windows_workspace_sessions(cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_submit({
+                    let weak = weak.clone();
+                    move |_, _, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.customize = None;
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_escape({
+                    let weak = weak.clone();
+                    move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.customize = None;
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                        });
+                    }
+                })
+        });
+
+        let sid_sub = session_id.clone();
+        let subtopic_input = cx.new(|cx| {
+            let mut input = TextInput::new("Subtopic / theme (optional)...", cx)
+                .with_text(rec.subtopic.clone().unwrap_or_default());
+            input.apply_colors(fg, bg, border, focus_border);
+            input
+                .on_change({
+                    let weak = weak.clone();
+                    move |text, _, cx| {
+                        let text = text.to_string();
+                        let sid = sid_sub.clone();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.set_session_subtopic(None, Some(sid), Some(text), cx);
+                        });
+                    }
+                })
+                .on_submit({
+                    let weak = weak.clone();
+                    move |_, _, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.customize = None;
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_escape({
+                    let weak = weak.clone();
+                    move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.customize = None;
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                        });
+                    }
+                })
+        });
+
+        let command_input = cx.new(|cx| TextInput::new("", cx));
+        let focus = name_input.read(cx).focus_handle.clone();
+        self.menu_open = false;
+        self.customize = Some(CustomizeState {
+            tab_id: None,
+            workspace_session_id: Some(session_id),
+            name_input,
+            subtopic_input,
             command_input,
         });
         focus.focus(window, cx);
@@ -2883,15 +3354,47 @@ impl TermWindow {
         cust: &CustomizeState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let Some(tab) = self.tabs.iter().find(|t| t.read(cx).id == cust.tab_id) else {
-            return div().into_any_element();
-        };
-        let tab_read = tab.read(cx);
-        let active_color = tab_read.custom_color;
-        let startup = tab_read.startup;
-        let pinned = tab_read.pinned;
-        let is_ai_context = tab_read.ai_context_id.is_some();
-        let tab_id = cust.tab_id;
+        let (active_color, startup, pinned, is_ai_context, current_subtopic, ctx_id) =
+            if let Some(tab_id) = cust.tab_id {
+                let Some(tab) = self.tabs.iter().find(|t| t.read(cx).id == tab_id) else {
+                    return div().into_any_element();
+                };
+                let tr = tab.read(cx);
+                (
+                    tr.custom_color,
+                    tr.startup,
+                    tr.pinned,
+                    tr.ai_context_id.is_some(),
+                    tr.subtopic.clone(),
+                    tr.ai_context_id.clone(),
+                )
+            } else if let Some(ws_id) = cust.workspace_session_id.as_deref() {
+                let Some(rec) = cx.global::<AppState>().workspace_sessions.get(ws_id) else {
+                    return div().into_any_element();
+                };
+                (
+                    rec.parsed_color(),
+                    false,
+                    rec.pinned,
+                    true,
+                    rec.subtopic.clone(),
+                    Some(rec.context_id.clone()),
+                )
+            } else {
+                return div().into_any_element();
+            };
+
+        let tab_id_opt = cust.tab_id;
+        let ws_id_opt = cust.workspace_session_id.clone();
+        let existing_subtopics = ctx_id
+            .as_deref()
+            .map(|cid| {
+                cx.global::<AppState>()
+                    .workspace_sessions
+                    .subtopics_for_context(cid)
+            })
+            .unwrap_or_default();
+
         let popover_left = if self.ai_panel.sidebar_open {
             self.ai_panel.sidebar_width + 12.0
         } else {
@@ -2903,6 +3406,8 @@ impl TermWindow {
         let muted = fg.opacity(0.6);
         let border = self.scheme.titlebar_text.to_rgba(0.18);
         let accent = self.scheme.remote.to_hsla();
+        let ws_clear = ws_id_opt.clone();
+        let ws_pin = ws_id_opt.clone();
 
         div()
             .id("customize-popover")
@@ -2910,7 +3415,7 @@ impl TermWindow {
             .absolute()
             .top(px(54.0))
             .left(px(popover_left))
-            .w(px(290.0))
+            .w(px(300.0))
             .p_3()
             .rounded_lg()
             .bg(bg)
@@ -2919,9 +3424,110 @@ impl TermWindow {
             .shadow_lg()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2p5()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(cust.name_input.clone())
+            .when(is_ai_context, |d| {
+                let sub_input = cust.subtopic_input.clone();
+                let tid_chip = tab_id_opt;
+                let sid_chip = ws_id_opt.clone();
+                let sub_clear_input = cust.subtopic_input.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child("Subtopic / Theme"),
+                        )
+                        .child(cust.subtopic_input.clone())
+                        .when(
+                            !existing_subtopics.is_empty() || current_subtopic.is_some(),
+                            |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .children(
+                                            existing_subtopics.into_iter().take(6).enumerate().map(
+                                                |(i, topic)| {
+                                                    let is_cur = current_subtopic.as_deref()
+                                                        == Some(topic.as_str());
+                                                    let t_val = topic.clone();
+                                                    let s_inp = sub_input.clone();
+                                                    let sid_c = sid_chip.clone();
+                                                    div()
+                                                        .id(("cust-subtopic-chip", i))
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .cursor_pointer()
+                                                        .bg(if is_cur {
+                                                            accent.opacity(0.28)
+                                                        } else {
+                                                            fg.opacity(0.10)
+                                                        })
+                                                        .hover(|s| s.bg(fg.opacity(0.18)))
+                                                        .text_size(px(10.0))
+                                                        .text_color(fg)
+                                                        .child(topic)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let t = t_val.clone();
+                                                                s_inp.update(cx, |inp, cx| {
+                                                                    inp.set_text(t.clone(), cx)
+                                                                });
+                                                                this.set_session_subtopic(
+                                                                    tid_chip,
+                                                                    sid_c.clone(),
+                                                                    Some(t),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                },
+                                            ),
+                                        )
+                                        .when(current_subtopic.is_some(), |d| {
+                                            let sid_clr = ws_id_opt.clone();
+                                            d.child(
+                                                div()
+                                                    .id("cust-subtopic-clear")
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .bg(fg.opacity(0.08))
+                                                    .hover(|s| s.bg(fg.opacity(0.18)))
+                                                    .text_size(px(10.0))
+                                                    .text_color(muted)
+                                                    .child("× Clear")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            sub_clear_input
+                                                                .update(cx, |inp, cx| {
+                                                                    inp.set_text("", cx)
+                                                                });
+                                                            this.set_session_subtopic(
+                                                                tab_id_opt,
+                                                                sid_clr.clone(),
+                                                                None,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            },
+                        ),
+                )
+            })
             .when(!is_ai_context, |d| d.child(cust.command_input.clone()))
             .child(
                 div()
@@ -2947,19 +3553,26 @@ impl TermWindow {
                             .justify_center()
                             .child(svg().path("icons/close.svg").size(px(11.0)).text_color(fg))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(t) =
-                                    this.tabs.iter().find(|t| t.read(cx).id == tab_id).cloned()
+                                if let Some(tid) = tab_id_opt
+                                    && let Some(t) =
+                                        this.tabs.iter().find(|t| t.read(cx).id == tid).cloned()
                                 {
                                     t.update(cx, |t, _| t.custom_color = None);
-                                    this.save_tab_customization(tab_id, cx);
-                                    cx.notify();
+                                    this.save_tab_customization(tid, cx);
+                                } else if let Some(sid) = ws_clear.as_deref() {
+                                    cx.global_mut::<AppState>()
+                                        .workspace_sessions
+                                        .set_color(sid, None);
+                                    notify_all_windows_workspace_sessions(cx);
                                 }
+                                cx.notify();
                             })),
                     )
                     .children(CustomColor::ALL.iter().enumerate().map(|(i, color)| {
                         let color = *color;
                         let (swatch, _) = self.scheme.custom_color(color);
                         let selected = active_color == Some(color);
+                        let ws_pick = ws_id_opt.clone();
                         div()
                             .id(("cust-swatch", i))
                             .debug_selector(move || format!("cust-swatch-{}", color.as_str()))
@@ -2975,13 +3588,19 @@ impl TermWindow {
                                 gpui::transparent_black()
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(t) =
-                                    this.tabs.iter().find(|t| t.read(cx).id == tab_id).cloned()
+                                if let Some(tid) = tab_id_opt
+                                    && let Some(t) =
+                                        this.tabs.iter().find(|t| t.read(cx).id == tid).cloned()
                                 {
                                     t.update(cx, |t, _| t.custom_color = Some(color));
-                                    this.save_tab_customization(tab_id, cx);
-                                    cx.notify();
+                                    this.save_tab_customization(tid, cx);
+                                } else if let Some(sid) = ws_pick.as_deref() {
+                                    cx.global_mut::<AppState>()
+                                        .workspace_sessions
+                                        .set_color(sid, Some(color));
+                                    notify_all_windows_workspace_sessions(cx);
                                 }
+                                cx.notify();
                             }))
                     })),
             )
@@ -3025,7 +3644,15 @@ impl TermWindow {
                                     .bg(gpui::white()),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_pin_tab(tab_id, cx);
+                                if let Some(tid) = tab_id_opt {
+                                    this.toggle_pin_tab(tid, cx);
+                                } else if let Some(sid) = ws_pin.as_deref() {
+                                    cx.global_mut::<AppState>()
+                                        .workspace_sessions
+                                        .toggle_pin(sid);
+                                    notify_all_windows_workspace_sessions(cx);
+                                    cx.notify();
+                                }
                             })),
                     ),
             )
@@ -3034,10 +3661,11 @@ impl TermWindow {
                     div()
                         .text_xs()
                         .text_color(muted)
-                        .child("AI Context session — not saved to Custom Tabs."),
+                        .child("AI Context session — persisted in Workspace history."),
                 )
             })
             .when(!is_ai_context, |d| {
+                let tid_startup = tab_id_opt.unwrap_or(0);
                 d.child(div().h(px(1.0)).bg(border)).child(
                     div()
                         .flex()
@@ -3076,11 +3704,14 @@ impl TermWindow {
                                         .bg(gpui::white()),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(t) =
-                                        this.tabs.iter().find(|t| t.read(cx).id == tab_id).cloned()
+                                    if let Some(t) = this
+                                        .tabs
+                                        .iter()
+                                        .find(|t| t.read(cx).id == tid_startup)
+                                        .cloned()
                                     {
                                         t.update(cx, |t, _| t.startup = !startup);
-                                        this.save_tab_customization(tab_id, cx);
+                                        this.save_tab_customization(tid_startup, cx);
                                         cx.notify();
                                     }
                                 })),
@@ -4394,8 +5025,9 @@ impl TermWindow {
         let vp = window.viewport_size();
         let menu_w = 232.0f32;
         let est_h = match &menu.target {
-            ContextMenuTarget::Hub { .. } => 330.0f32,
-            ContextMenuTarget::Session { .. } => 350.0f32,
+            ContextMenuTarget::Hub { .. } => 360.0f32,
+            ContextMenuTarget::Session { .. } => 420.0f32,
+            ContextMenuTarget::SavedSession { .. } => 340.0f32,
             ContextMenuTarget::Skill { .. } => 240.0f32,
         };
         let max_x = (f32::from(vp.width) - menu_w - 8.0).max(8.0);
@@ -4411,6 +5043,10 @@ impl TermWindow {
             }
             ContextMenuTarget::Session { tab_id } => self
                 .build_session_context_menu(*tab_id, bg, fg, muted, border, hover_bg, danger, cx),
+            ContextMenuTarget::SavedSession { session_id } => self
+                .build_saved_session_context_menu(
+                    session_id, bg, fg, muted, border, hover_bg, danger, cx,
+                ),
             ContextMenuTarget::Skill { skill } => {
                 self.build_skill_context_menu(skill, bg, fg, muted, border, hover_bg, cx)
             }
@@ -4527,6 +5163,19 @@ impl TermWindow {
         let path_reveal = ctx.path.clone();
         let path_copy = ctx.path.to_string_lossy().into_owned();
         let id_close_all = ctx.id.clone();
+        let active_ids: HashSet<String> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.read(cx).workspace_session_id.clone())
+            .collect();
+        let dormant_count = cx
+            .global::<AppState>()
+            .workspace_sessions
+            .for_context(context_id)
+            .into_iter()
+            .filter(|s| !active_ids.contains(&s.id))
+            .count();
+        let id_clear_history = ctx.id.clone();
 
         div()
             .flex()
@@ -4756,24 +5405,50 @@ impl TermWindow {
                     this.copy_text_to_clipboard(path_copy.clone(), None, cx);
                 })),
             )
-            .when(open_count > 0, |d| {
-                d.child(div().h(px(1.0)).my_1().bg(border)).child(
-                    Self::context_menu_row(
-                        "ctx-menu-hub-close-all".into(),
-                        format!("Close All Sessions ({open_count})"),
-                        None,
-                        true,
-                        true,
-                        fg,
-                        muted,
-                        hover_bg,
-                        danger,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.context_menu = None;
-                        this.close_all_tabs_in_context(&id_close_all, window, cx);
-                    })),
-                )
+            .when(open_count > 0 || dormant_count > 0, |d| {
+                d.child(div().h(px(1.0)).my_1().bg(border))
+                    .when(open_count > 0, |d| {
+                        d.child(
+                            Self::context_menu_row(
+                                "ctx-menu-hub-close-all".into(),
+                                format!("⏹ End Active Sessions ({open_count})"),
+                                None,
+                                true,
+                                false,
+                                fg,
+                                muted,
+                                hover_bg,
+                                danger,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.context_menu = None;
+                                    this.close_all_tabs_in_context(&id_close_all, window, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when(dormant_count > 0, |d| {
+                        d.child(
+                            Self::context_menu_row(
+                                "ctx-menu-hub-clear-history".into(),
+                                format!("🗑 Clear Saved History ({dormant_count})"),
+                                None,
+                                true,
+                                true,
+                                fg,
+                                muted,
+                                hover_bg,
+                                danger,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.clear_saved_history_for_context(&id_clear_history, cx);
+                                },
+                            )),
+                        )
+                    })
             })
             .into_any_element()
     }
@@ -4805,6 +5480,15 @@ impl TermWindow {
         let cwd = tab.current_directory();
         let cwd_str = cwd.to_string_lossy().into_owned();
         let ctx_id = tab.ai_context_id.clone();
+        let current_subtopic = tab.subtopic.clone();
+        let hub_subtopics = ctx_id
+            .as_deref()
+            .map(|cid| {
+                cx.global::<AppState>()
+                    .workspace_sessions
+                    .subtopics_for_context(cid)
+            })
+            .unwrap_or_default();
         let visible_count = self.visible_tab_indices(cx).len();
         let split_v_sc = if cfg!(target_os = "macos") {
             "⌘D"
@@ -4924,7 +5608,11 @@ impl TermWindow {
             .child(
                 Self::context_menu_row(
                     "ctx-menu-tab-rename".into(),
-                    "Rename / Customize…",
+                    if ctx_id.is_some() {
+                        "Rename / Subtopic…"
+                    } else {
+                        "Rename / Customize…"
+                    },
                     Some("F2"),
                     true,
                     false,
@@ -4937,6 +5625,69 @@ impl TermWindow {
                     this.context_menu = None;
                     this.open_customize_for_tab(tab_id, window, cx);
                 })),
+            )
+            .when(
+                ctx_id.is_some() && (!hub_subtopics.is_empty() || current_subtopic.is_some()),
+                |d| {
+                    d.children(
+                        hub_subtopics
+                            .into_iter()
+                            .take(5)
+                            .enumerate()
+                            .map(|(i, topic)| {
+                                let is_cur = current_subtopic.as_deref() == Some(topic.as_str());
+                                let label = if is_cur {
+                                    format!("✓ Subtopic: {topic}")
+                                } else {
+                                    format!("📁 Move to {topic}")
+                                };
+                                Self::context_menu_row(
+                                    SharedString::from(format!("ctx-menu-tab-sub-{i}")),
+                                    label,
+                                    None,
+                                    !is_cur,
+                                    false,
+                                    fg,
+                                    muted,
+                                    hover_bg,
+                                    danger,
+                                )
+                                .when(!is_cur, |r| {
+                                    let t = topic.clone();
+                                    r.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.set_session_subtopic(
+                                            Some(tab_id),
+                                            None,
+                                            Some(t.clone()),
+                                            cx,
+                                        );
+                                    }))
+                                })
+                            }),
+                    )
+                    .when(current_subtopic.is_some(), |d| {
+                        d.child(
+                            Self::context_menu_row(
+                                "ctx-menu-tab-sub-clear".into(),
+                                "× Clear Subtopic",
+                                None,
+                                true,
+                                false,
+                                fg,
+                                muted,
+                                hover_bg,
+                                danger,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.set_session_subtopic(Some(tab_id), None, None, cx);
+                                },
+                            )),
+                        )
+                    })
+                },
             )
             .child(
                 Self::context_menu_row(
@@ -5012,24 +5763,27 @@ impl TermWindow {
                     hover_bg,
                     danger,
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.context_menu = None;
-                    if let Some(cid) = ctx_id.clone() {
-                        this.open_ai_context_tab_in_window(
-                            cid,
-                            title_for_dup.clone(),
-                            active_color,
-                            &cwd_for_dup,
-                            None,
-                            true,
-                            None,
-                            window,
-                            cx,
-                        );
-                    } else {
-                        this.new_tab(None, Some(&cwd_for_dup), None, false, window, cx);
-                    }
-                })),
+                .on_click({
+                    let ctx_id_dup = ctx_id.clone();
+                    cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        if let Some(cid) = ctx_id_dup.clone() {
+                            this.open_ai_context_tab_in_window(
+                                cid,
+                                title_for_dup.clone(),
+                                active_color,
+                                &cwd_for_dup,
+                                None,
+                                true,
+                                None,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.new_tab(None, Some(&cwd_for_dup), None, false, window, cx);
+                        }
+                    })
+                }),
             )
             .when(!self.tty_only, |d| {
                 d.child(
@@ -5118,10 +5872,14 @@ impl TermWindow {
             .child(
                 Self::context_menu_row(
                     "ctx-menu-tab-close".into(),
-                    "Close Tab",
+                    if ctx_id.is_some() {
+                        "⏹ End Session (Keep in History)"
+                    } else {
+                        "Close Tab"
+                    },
                     Some(close_sc),
                     true,
-                    true,
+                    ctx_id.is_none(),
                     fg,
                     muted,
                     hover_bg,
@@ -5134,6 +5892,25 @@ impl TermWindow {
                     }
                 })),
             )
+            .when(ctx_id.is_some(), |d| {
+                d.child(
+                    Self::context_menu_row(
+                        "ctx-menu-tab-delete-perm".into(),
+                        "🗑 Delete Session Permanently",
+                        None,
+                        true,
+                        true,
+                        fg,
+                        muted,
+                        hover_bg,
+                        danger,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.delete_live_session_by_tab_id(tab_id, window, cx);
+                    })),
+                )
+            })
             .when(visible_count > 1, |d| {
                 d.child(
                     Self::context_menu_row(
@@ -5160,6 +5937,298 @@ impl TermWindow {
                     })),
                 )
             })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_saved_session_context_menu(
+        &self,
+        session_id: &str,
+        _bg: gpui::Hsla,
+        fg: gpui::Hsla,
+        muted: gpui::Hsla,
+        border: gpui::Hsla,
+        hover_bg: gpui::Hsla,
+        danger: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(rec) = cx
+            .global::<AppState>()
+            .workspace_sessions
+            .get(session_id)
+            .cloned()
+        else {
+            return div()
+                .text_xs()
+                .text_color(muted)
+                .p_2()
+                .child("Session removed")
+                .into_any_element();
+        };
+        let active_color = rec.parsed_color();
+        let hub_subtopics = cx
+            .global::<AppState>()
+            .workspace_sessions
+            .subtopics_for_context(&rec.context_id);
+        let sid_resume = rec.id.clone();
+        let sid_fork = rec.id.clone();
+        let sid_edit = rec.id.clone();
+        let sid_pin = rec.id.clone();
+        let sid_del = rec.id.clone();
+        let sid_clear_col = rec.id.clone();
+        let sid_clear_sub = rec.id.clone();
+        let cwd_reveal = Path::new(&rec.cwd).to_path_buf();
+        let subtitle = match (rec.agent_profile, rec.subtopic.as_deref()) {
+            (Some(a), Some(sub)) => format!(
+                "{} · {} · {}",
+                a.label(),
+                sub,
+                format_with_tilde(&cwd_reveal)
+            ),
+            (Some(a), None) => format!("{} · {}", a.label(), format_with_tilde(&cwd_reveal)),
+            (None, Some(sub)) => format!("{sub} · {}", format_with_tilde(&cwd_reveal)),
+            (None, None) => format_with_tilde(&cwd_reveal),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(fg)
+                            .truncate()
+                            .child(rec.display_title().to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(muted)
+                            .truncate()
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(CustomColor::ALL.iter().enumerate().map(|(i, color)| {
+                        let color = *color;
+                        let swatch = self.scheme.custom_color(color).0.to_hsla();
+                        let selected = active_color == Some(color);
+                        let sid = rec.id.clone();
+                        div()
+                            .id(("ctx-menu-saved-color", i))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(swatch)
+                            .border_2()
+                            .border_color(if selected {
+                                fg
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                cx.global_mut::<AppState>()
+                                    .workspace_sessions
+                                    .set_color(&sid, Some(color));
+                                notify_all_windows_workspace_sessions(cx);
+                                cx.notify();
+                            }))
+                    }))
+                    .child(
+                        div()
+                            .id("ctx-menu-saved-color-clear")
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(fg.opacity(0.10))
+                            .hover(|s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(muted)
+                            .child("×")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                cx.global_mut::<AppState>()
+                                    .workspace_sessions
+                                    .set_color(&sid_clear_col, None);
+                                notify_all_windows_workspace_sessions(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().h(px(1.0)).my_1().bg(border))
+            .child(
+                Self::context_menu_row(
+                    "ctx-menu-saved-resume".into(),
+                    "▶ Resume Conversation",
+                    None,
+                    true,
+                    false,
+                    fg,
+                    muted,
+                    hover_bg,
+                    danger,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.context_menu = None;
+                    this.resume_workspace_session(sid_resume.clone(), false, window, cx);
+                })),
+            )
+            .when(rec.agent_profile.is_some(), |d| {
+                d.child(
+                    Self::context_menu_row(
+                        "ctx-menu-saved-fork".into(),
+                        "⚡ Branch / Fork Copy",
+                        None,
+                        true,
+                        false,
+                        fg,
+                        muted,
+                        hover_bg,
+                        danger,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.resume_workspace_session(sid_fork.clone(), true, window, cx);
+                    })),
+                )
+            })
+            .child(div().h(px(1.0)).my_1().bg(border))
+            .child(
+                Self::context_menu_row(
+                    "ctx-menu-saved-edit".into(),
+                    "Rename / Subtopic…",
+                    None,
+                    true,
+                    false,
+                    fg,
+                    muted,
+                    hover_bg,
+                    danger,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.context_menu = None;
+                    this.open_customize_for_saved_session(sid_edit.clone(), window, cx);
+                })),
+            )
+            .children(
+                hub_subtopics
+                    .into_iter()
+                    .take(5)
+                    .enumerate()
+                    .map(|(i, topic)| {
+                        let is_cur = rec.subtopic.as_deref() == Some(topic.as_str());
+                        let sid_m = rec.id.clone();
+                        Self::context_menu_row(
+                            SharedString::from(format!("ctx-menu-saved-sub-{i}")),
+                            if is_cur {
+                                format!("✓ Subtopic: {topic}")
+                            } else {
+                                format!("📁 Move to {topic}")
+                            },
+                            None,
+                            !is_cur,
+                            false,
+                            fg,
+                            muted,
+                            hover_bg,
+                            danger,
+                        )
+                        .when(!is_cur, |r| {
+                            let t = topic.clone();
+                            r.on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.set_session_subtopic(
+                                    None,
+                                    Some(sid_m.clone()),
+                                    Some(t.clone()),
+                                    cx,
+                                );
+                            }))
+                        })
+                    }),
+            )
+            .when(rec.subtopic.is_some(), |d| {
+                d.child(
+                    Self::context_menu_row(
+                        "ctx-menu-saved-sub-clear".into(),
+                        "× Clear Subtopic",
+                        None,
+                        true,
+                        false,
+                        fg,
+                        muted,
+                        hover_bg,
+                        danger,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.set_session_subtopic(None, Some(sid_clear_sub.clone()), None, cx);
+                    })),
+                )
+            })
+            .child(
+                Self::context_menu_row(
+                    "ctx-menu-saved-pin".into(),
+                    if rec.pinned {
+                        "☆ Unpin Session"
+                    } else {
+                        "★ Pin Session"
+                    },
+                    None,
+                    true,
+                    false,
+                    fg,
+                    muted,
+                    hover_bg,
+                    danger,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.global_mut::<AppState>()
+                        .workspace_sessions
+                        .toggle_pin(&sid_pin);
+                    notify_all_windows_workspace_sessions(cx);
+                    cx.notify();
+                })),
+            )
+            .child(div().h(px(1.0)).my_1().bg(border))
+            .child(
+                Self::context_menu_row(
+                    "ctx-menu-saved-delete".into(),
+                    "🗑 Delete from History",
+                    None,
+                    true,
+                    true,
+                    fg,
+                    muted,
+                    hover_bg,
+                    danger,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.context_menu = None;
+                    this.delete_workspace_session(sid_del.clone(), window, cx);
+                })),
+            )
             .into_any_element()
     }
 

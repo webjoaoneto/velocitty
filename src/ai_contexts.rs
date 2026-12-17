@@ -133,8 +133,25 @@ pub fn default_roots(home: &Path) -> Vec<ContextRoot> {
 }
 
 impl ContextConfig {
+    #[cfg(not(test))]
     pub fn load() -> Self {
         Self::load_from(&config_dir().join("ai_contexts.json"), &home_dir())
+    }
+
+    #[cfg(test)]
+    pub fn load() -> Self {
+        // Keep test runs hermetic without reading host $HOME or user config.
+        let _ = config_dir();
+        Self {
+            roots: Vec::new(),
+            show_non_hub_folders: false,
+            selected_agent_profile: AgentProfile::Agy,
+            sidebar_open: true,
+            sidebar_width: 280.0,
+            skills_height: default_skills_height(),
+            context_colors: BTreeMap::new(),
+            context_order: Vec::new(),
+        }
     }
 
     pub fn load_from(path: &Path, home: &Path) -> Self {
@@ -171,9 +188,13 @@ impl ContextConfig {
         atomic_write_json(path, self)
     }
 
+    #[cfg(not(test))]
     pub fn save(&self) {
         let _ = self.save_to(&config_dir().join("ai_contexts.json"));
     }
+
+    #[cfg(test)]
+    pub fn save(&self) {}
 
     pub fn clamp(&mut self) {
         self.sidebar_width = self.sidebar_width.clamp(200.0, 520.0);

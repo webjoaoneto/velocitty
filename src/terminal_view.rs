@@ -22,6 +22,7 @@ use crate::agent_hooks::{
     ENV_STATUS_FILE, ENV_TAB_ID, HookActivityState, cleanup_tab_hook_status, read_tab_hook_status,
     status_file_for_tab,
 };
+use crate::ai_contexts::AgentProfile;
 use crate::config::{CursorBlink, CursorShape, ScrollbarVisibility, Settings, home_dir};
 use crate::custom_tabs::{CustomTabEntry, CustomTabSnapshot};
 use crate::i18n::tr;
@@ -278,6 +279,12 @@ pub struct AiContextTabInit {
     pub command: Option<String>,
     pub submit: bool,
     pub draft: Option<String>,
+    pub workspace_session_id: Option<String>,
+    pub agent_profile: Option<AgentProfile>,
+    pub agent_session_id: Option<String>,
+    pub subtopic: Option<String>,
+    pub pinned: bool,
+    pub custom_title: Option<String>,
 }
 
 pub struct TermTab {
@@ -286,6 +293,10 @@ pub struct TermTab {
     pub focus_handle: FocusHandle,
     pub custom_entry_id: Option<u64>,
     pub ai_context_id: Option<String>,
+    pub workspace_session_id: Option<String>,
+    pub agent_profile: Option<AgentProfile>,
+    pub agent_session_id: Option<String>,
+    pub subtopic: Option<String>,
     pub context_title: Option<String>,
     pub ai_osc_title: Option<String>,
     pub hook_prompt_title: Option<String>,
@@ -385,8 +396,18 @@ impl TermTab {
             restore.map(|r| r.id)
         };
         let ai_context_id = ai_init.as_ref().map(|a| a.context_id.clone());
+        let workspace_session_id = ai_init
+            .as_ref()
+            .and_then(|a| a.workspace_session_id.clone());
+        let agent_profile = ai_init.as_ref().and_then(|a| a.agent_profile);
+        let agent_session_id = ai_init.as_ref().and_then(|a| a.agent_session_id.clone());
+        let subtopic = ai_init.as_ref().and_then(|a| a.subtopic.clone());
         let context_title = ai_init.as_ref().and_then(|a| a.title.clone());
-        let custom_title = restore.and_then(|r| r.title.clone());
+        let custom_title = ai_init
+            .as_ref()
+            .and_then(|a| a.custom_title.clone())
+            .or_else(|| restore.and_then(|r| r.title.clone()));
+        let pinned = ai_init.as_ref().is_some_and(|a| a.pinned);
         let custom_color = ai_init
             .as_ref()
             .and_then(|a| a.color)
@@ -474,6 +495,10 @@ impl TermTab {
             focus_handle: cx.focus_handle(),
             custom_entry_id,
             ai_context_id,
+            workspace_session_id,
+            agent_profile,
+            agent_session_id,
+            subtopic,
             context_title,
             ai_osc_title: None,
             hook_prompt_title: None,
@@ -487,7 +512,7 @@ impl TermTab {
             window_title: default_title,
             osc_title: None,
             session_state: SessionState::default(),
-            pinned: false,
+            pinned,
             activity: AgentActivity::Idle,
             hook_status_path,
             hook_status_mtime: None,
@@ -755,18 +780,32 @@ impl TermTab {
         }
     }
 
-    fn poll_hook_status(&mut self) -> bool {
+    fn poll_hook_status(&mut self) -> (bool, bool) {
         let Ok(meta) = std::fs::metadata(&self.hook_status_path) else {
-            return false;
+            return (false, false);
         };
         let modified = meta.modified().ok();
         if self.hook_status_mtime.is_some() && modified == self.hook_status_mtime {
-            return false;
+            return (false, false);
         }
         let mut title_changed = false;
+        let mut metadata_changed = false;
         if let Some(payload) = read_tab_hook_status(&self.hook_status_path) {
             self.hook_status_mtime = modified;
             self.hook_activity = Some(payload.state.into());
+            if let Some(sid) = payload.session_id
+                && self.agent_session_id.as_deref() != Some(sid.as_str())
+            {
+                self.agent_session_id = Some(sid);
+                metadata_changed = true;
+            }
+            if self.agent_profile.is_none()
+                && let Some(hint) = payload.agent_hint.as_deref()
+                && let Some(parsed) = AgentProfile::parse(hint)
+            {
+                self.agent_profile = Some(parsed);
+                metadata_changed = true;
+            }
             if payload.event.eq_ignore_ascii_case("sessionstart") {
                 if self.ai_osc_title.take().is_some() || self.hook_prompt_title.take().is_some() {
                     title_changed = true;
@@ -776,12 +815,16 @@ impl TermTab {
                 title_changed = true;
             }
         }
-        title_changed
+        (title_changed, metadata_changed)
     }
 
     pub fn refresh_activity(&mut self, cx: &mut Context<Self>) {
-        if self.poll_hook_status() {
+        let (title_changed, metadata_changed) = self.poll_hook_status();
+        if title_changed {
             self.recompute_titles(cx);
+        }
+        if metadata_changed {
+            cx.emit(TermTabEvent::StateChanged);
         }
         let recent_output = self
             .last_pty_output_at
@@ -911,6 +954,17 @@ impl TermTab {
             }
         }
         let next_state = classify_pty(self.backend.pty_fd, self.backend.shell_pid);
+        if self.agent_profile.is_none() && next_state.kind == SessionKind::Active {
+            let cmd_token = next_state
+                .command_line
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.rsplit('/').next())
+                .unwrap_or_default();
+            if let Some(profile) = AgentProfile::parse(cmd_token) {
+                self.agent_profile = Some(profile);
+            }
+        }
         if next_state != self.session_state {
             let prev_kind = self.session_state.kind;
             self.session_state = next_state;
