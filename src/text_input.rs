@@ -1,3 +1,4 @@
+use crate::app_state::{CopyAction, PasteAction, SelectAllAction};
 use std::ops::Range;
 
 use gpui::{
@@ -74,6 +75,22 @@ impl TextInput {
         self.selected_range = 0..self.text.len();
         self.selection_reversed = false;
         cx.notify();
+    }
+
+    pub fn copy_selection(&self, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            let s = self.text[self.selected_range.clone()].to_string();
+            cx.write_to_clipboard(ClipboardItem::new_string(s));
+        }
+    }
+
+    pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let single_line = text.replace(['\r', '\n'], " ");
+            self.replace_selection(&single_line, window, cx);
+        }
     }
 
     pub fn on_change(
@@ -288,29 +305,48 @@ impl TextInput {
                 }
                 "c" => {
                     cx.stop_propagation();
-                    if !self.selected_range.is_empty() {
-                        let s = self.text[self.selected_range.clone()].to_string();
-                        cx.write_to_clipboard(ClipboardItem::new_string(s));
-                    }
+                    self.copy_selection(cx);
                     return;
                 }
                 "x" => {
                     cx.stop_propagation();
+                    self.copy_selection(cx);
                     if !self.selected_range.is_empty() {
-                        let s = self.text[self.selected_range.clone()].to_string();
-                        cx.write_to_clipboard(ClipboardItem::new_string(s));
                         self.replace_selection("", window, cx);
                     }
                     return;
                 }
                 "v" => {
                     cx.stop_propagation();
-                    if let Some(item) = cx.read_from_clipboard()
-                        && let Some(text) = item.text()
-                    {
-                        let single_line = text.replace(['\r', '\n'], " ");
-                        self.replace_selection(&single_line, window, cx);
+                    self.paste_clipboard(window, cx);
+                    return;
+                }
+                "left" if cfg!(target_os = "macos") => {
+                    cx.stop_propagation();
+                    if ks.modifiers.shift {
+                        self.select_to(0, cx);
+                    } else {
+                        self.move_to(0, cx);
                     }
+                    return;
+                }
+                "right" if cfg!(target_os = "macos") => {
+                    cx.stop_propagation();
+                    let len = self.text.len();
+                    if ks.modifiers.shift {
+                        self.select_to(len, cx);
+                    } else {
+                        self.move_to(len, cx);
+                    }
+                    return;
+                }
+                "backspace" if cfg!(target_os = "macos") => {
+                    cx.stop_propagation();
+                    if self.selected_range.is_empty() {
+                        let cursor = self.cursor_offset();
+                        self.selected_range = 0..cursor;
+                    }
+                    self.replace_selection("", window, cx);
                     return;
                 }
                 _ => return,
@@ -613,6 +649,18 @@ impl Render for TextInput {
             .id("text-input")
             .track_focus(&self.focus_handle)
             .key_context("TextInput")
+            .on_action(cx.listener(|this, _: &SelectAllAction, _, cx| {
+                cx.stop_propagation();
+                this.select_all(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyAction, _, cx| {
+                cx.stop_propagation();
+                this.copy_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &PasteAction, window, cx| {
+                cx.stop_propagation();
+                this.paste_clipboard(window, cx);
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))

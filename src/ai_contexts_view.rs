@@ -4231,4 +4231,71 @@ mod e2e_tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[gpui::test]
+    async fn text_input_select_all_does_not_leak_to_terminal(cx: &mut gpui::TestAppContext) {
+        #[cfg(target_os = "macos")]
+        const KEY_SELECT_ALL: &str = "cmd-a";
+        #[cfg(not(target_os = "macos"))]
+        const KEY_SELECT_ALL: &str = "ctrl-a";
+
+        cx.executor().allow_parking();
+        let dir = temp_e2e_dir("input-select-all");
+        cx.update(|cx| {
+            let mut state = AppState::new();
+            state.settings.shell = "/bin/sh".to_string();
+            state.ai_context_config.roots.clear();
+            state.ai_context_config.sidebar_open = true;
+            state.custom_tabs.entries.clear();
+            cx.set_global(state);
+            register_keybindings(cx);
+        });
+
+        let window = cx.add_window(|window, cx| {
+            let mut win = TermWindow::new(1, window, cx);
+            win.open_initial_tab(
+                None,
+                Some(dir.to_string_lossy().into_owned()),
+                None,
+                window,
+                cx,
+            );
+            win
+        });
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        window
+            .update(&mut vcx, |win, window, cx| {
+                let fh = win.ai_panel.context_search.read(cx).focus_handle.clone();
+                fh.focus(window, cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+
+        vcx.simulate_input("cloud");
+        vcx.simulate_keystrokes(KEY_SELECT_ALL);
+        vcx.run_until_parked();
+
+        window
+            .read_with(&vcx, |win, cx| {
+                let input = win.ai_panel.context_search.read(cx);
+                assert_eq!(input.text, "cloud");
+                assert_eq!(
+                    input.selected_range,
+                    0..5,
+                    "Cmd+A / Ctrl+A must select all text inside focused TextInput"
+                );
+                let tab = win.visible_current_tab(cx).expect("active terminal tab");
+                assert_eq!(
+                    tab.read(cx).backend.selection_text(),
+                    None,
+                    "SelectAll in TextInput must not select the background TTY screen"
+                );
+            })
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

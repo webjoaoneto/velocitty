@@ -5509,18 +5509,24 @@ impl Render for TermWindow {
             .on_action(cx.listener(|_, _: &OpenAbout, _, cx| {
                 open_about_window(cx);
             }))
-            .on_action(cx.listener(|this, _: &CopyAction, _, cx| {
-                if let Some(pane) = this.active_focused_pane(cx) {
+            .on_action(cx.listener(|this, _: &CopyAction, window, cx| {
+                if let Some(pane) = this.active_focused_pane(cx)
+                    && pane.read(cx).focus_handle.is_focused(window)
+                {
                     pane.update(cx, |t, cx| t.copy_selection(cx));
                 }
             }))
-            .on_action(cx.listener(|this, _: &PasteAction, _, cx| {
-                if let Some(pane) = this.active_focused_pane(cx) {
+            .on_action(cx.listener(|this, _: &PasteAction, window, cx| {
+                if let Some(pane) = this.active_focused_pane(cx)
+                    && pane.read(cx).focus_handle.is_focused(window)
+                {
                     pane.update(cx, |t, cx| t.paste_clipboard(cx));
                 }
             }))
-            .on_action(cx.listener(|this, _: &SelectAllAction, _, cx| {
-                if let Some(pane) = this.active_focused_pane(cx) {
+            .on_action(cx.listener(|this, _: &SelectAllAction, window, cx| {
+                if let Some(pane) = this.active_focused_pane(cx)
+                    && pane.read(cx).focus_handle.is_focused(window)
+                {
                     pane.update(cx, |t, cx| t.select_all(cx));
                 }
             }))
