@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     ClipboardItem, Context, CursorStyle, KeyDownEvent, MouseButton, SharedString, Window, div,
-    prelude::*, px,
+    prelude::*, px, svg,
 };
 
 use crate::ai_contexts::{
@@ -1353,8 +1353,11 @@ impl TermWindow {
                                 div().flex().items_center().gap_1().child(
                                     div()
                                         .id("sidebar-rescan-btn")
-                                        .px_1p5()
-                                        .py_0p5()
+                                        .w(px(24.0))
+                                        .h(px(22.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .rounded_md()
                                         .cursor_pointer()
                                         .bg(fg.opacity(0.08))
@@ -1362,9 +1365,13 @@ impl TermWindow {
                                         .text_xs()
                                         .text_color(fg)
                                         .child(if self.ai_panel.is_scanning {
-                                            "..."
+                                            "...".into_any_element()
                                         } else {
-                                            "↻"
+                                            svg()
+                                                .path("icons/refresh.svg")
+                                                .size(px(12.0))
+                                                .text_color(fg)
+                                                .into_any_element()
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.start_ai_catalog_scan(cx);

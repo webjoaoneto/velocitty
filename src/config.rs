@@ -97,7 +97,11 @@ impl Default for Settings {
             highlight_sessions: true,
             use_system_font: false,
             font_family: default_monospace_family().to_string(),
-            font_size: 12.0,
+            font_size: if cfg!(target_os = "linux") {
+                default_font_size()
+            } else {
+                12.0
+            },
             line_spacing: 1.0,
             column_spacing: 1.0,
             bold_is_bright: true,
@@ -129,9 +133,25 @@ impl Settings {
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        let mut settings: Self = serde_json::from_str(&raw).unwrap_or_default();
+        Self::from_json(&raw)
+    }
+
+    fn from_json(raw: &str) -> Self {
+        let mut settings: Self = serde_json::from_str(raw).unwrap_or_default();
+        settings.migrate_generic_font();
         settings.clamp();
         settings
+    }
+
+    fn migrate_generic_font(&mut self) {
+        if !cfg!(target_os = "linux") || !self.font_family.trim().eq_ignore_ascii_case("monospace")
+        {
+            return;
+        }
+        self.font_family = default_monospace_family().to_string();
+        if self.font_size == 12.0 {
+            self.font_size = default_font_size();
+        }
     }
 
     #[cfg(test)]
@@ -205,6 +225,8 @@ pub fn default_monospace_family() -> &'static str {
         "Monaco"
     } else if cfg!(target_os = "windows") {
         "Consolas"
+    } else if cfg!(target_os = "linux") {
+        crate::fonts::TERMINAL_FAMILY
     } else {
         "Monospace"
     }
@@ -213,6 +235,8 @@ pub fn default_monospace_family() -> &'static str {
 pub fn default_font_size() -> f32 {
     if cfg!(target_os = "macos") {
         12.0
+    } else if cfg!(target_os = "linux") {
+        13.0
     } else {
         11.0
     }
@@ -304,15 +328,62 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_iterm2_monaco_12() {
+    fn defaults_per_platform() {
         let s = Settings::default();
         assert!(!s.use_system_font);
         assert_eq!(s.palette, "iTerm2");
-        assert_eq!(s.font_size, 12.0);
-        assert_eq!(s.effective_font_size(), 12.0);
         assert_eq!(s.cursor_blink, CursorBlink::Off);
+        let size = if cfg!(target_os = "linux") {
+            13.0
+        } else {
+            12.0
+        };
+        assert_eq!(s.font_size, size);
+        assert_eq!(s.effective_font_size(), size);
         if cfg!(target_os = "macos") {
             assert_eq!(s.font_family, "Monaco");
         }
+        if cfg!(target_os = "linux") {
+            assert_eq!(s.font_family, "Geist Mono");
+        }
+    }
+
+    fn loaded_font(raw: &str) -> (String, f32) {
+        let s = Settings::from_json(raw);
+        (s.font_family, s.font_size)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generic_font_is_migrated() {
+        assert_eq!(
+            loaded_font(r#"{"font_family":"Monospace","font_size":12.0}"#),
+            ("Geist Mono".to_string(), 13.0)
+        );
+        assert_eq!(
+            loaded_font(r#"{"font_family":"monospace","font_size":16.0}"#),
+            ("Geist Mono".to_string(), 16.0)
+        );
+    }
+
+    #[test]
+    fn custom_font_is_untouched() {
+        assert_eq!(
+            loaded_font(r#"{"font_family":"Hack","font_size":12.0}"#),
+            ("Hack".to_string(), 12.0)
+        );
+        assert_eq!(
+            loaded_font(r#"{"font_family":"Noto Sans Mono","font_size":10.5}"#),
+            ("Noto Sans Mono".to_string(), 10.5)
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn generic_font_is_kept() {
+        assert_eq!(
+            loaded_font(r#"{"font_family":"Monospace","font_size":12.0}"#),
+            ("Monospace".to_string(), 12.0)
+        );
     }
 }

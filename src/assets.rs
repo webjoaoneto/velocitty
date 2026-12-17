@@ -17,7 +17,31 @@ const ICONS: &[(&str, &[u8])] = &[
     ),
     (
         "icons/overview.svg",
-        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" d="M2 2.5A1.5 1.5 0 0 1 3.5 1h3A1.5 1.5 0 0 1 8 2.5v3A1.5 1.5 0 0 1 6.5 7h-3A1.5 1.5 0 0 1 2 5.5v-3zm6 6A1.5 1.5 0 0 1 9.5 7h3A1.5 1.5 0 0 1 14 8.5v3a1.5 1.5 0 0 1-1.5 1.5h-3A1.5 1.5 0 0 1 8 11.5v-3zm0-6A1.5 1.5 0 0 1 9.5 1h3A1.5 1.5 0 0 1 14 2.5v3A1.5 1.5 0 0 1 12.5 7h-3A1.5 1.5 0 0 1 8 5.5v-3zm-6 6A1.5 1.5 0 0 1 3.5 7h3A1.5 1.5 0 0 1 8 8.5v3A1.5 1.5 0 0 1 6.5 13h-3A1.5 1.5 0 0 1 2 11.5v-3z"/></svg>"#,
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="1.75" width="4.5" height="4.5" rx="1.25"/><rect x="9.75" y="1.75" width="4.5" height="4.5" rx="1.25"/><rect x="1.75" y="9.75" width="4.5" height="4.5" rx="1.25"/><rect x="9.75" y="9.75" width="4.5" height="4.5" rx="1.25"/></g></svg>"#,
+    ),
+    (
+        "icons/plus.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 1v9M1 5.5h9"/></g></svg>"#,
+    ),
+    (
+        "icons/split-vertical.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><rect x="0.5" y="0.5" width="10" height="10" rx="1.5"/><path d="M5.5 0.5v10"/></g></svg>"#,
+    ),
+    (
+        "icons/split-horizontal.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><g fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><rect x="0.5" y="0.5" width="10" height="10" rx="1.5"/><path d="M0.5 5.5h10"/></g></svg>"#,
+    ),
+    (
+        "icons/detach.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><g fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l6-6M4.5 3H9v4.5"/></g></svg>"#,
+    ),
+    (
+        "icons/reattach.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><g fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3L3 9M3 4.5V9h4.5"/></g></svg>"#,
+    ),
+    (
+        "icons/refresh.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><g fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6a4 4 0 1 1-1.2-2.85L10 4.3M10 1.8v2.5H7.5"/></g></svg>"#,
     ),
     (
         "icons/menu.svg",

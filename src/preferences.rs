@@ -805,6 +805,7 @@ impl Render for PreferencesWindow {
 
         div()
             .id("preferences-window")
+            .font(crate::fonts::ui_font())
             .size_full()
             .relative()
             .flex()
@@ -1345,7 +1346,7 @@ fn render_palette_card(
     let c10 = scheme.ansi[9].to_hsla();
     let c12 = scheme.ansi[11].to_hsla();
     let c15 = scheme.ansi[14].to_hsla();
-    let mono = font(crate::config::default_monospace_family());
+    let mono = crate::fonts::terminal_font(crate::config::default_monospace_family());
 
     div()
         .id(SharedString::from(format!("pal-{}", palette.id)))

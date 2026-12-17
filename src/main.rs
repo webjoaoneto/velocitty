@@ -6,6 +6,7 @@ mod assets;
 mod config;
 mod custom_tabs;
 mod dialogs;
+mod fonts;
 mod i18n;
 mod palette;
 mod preferences;
@@ -226,6 +227,7 @@ fn main() {
         cx.activate(true);
     });
     app.run(move |cx: &mut App| {
+        fonts::setup(cx);
         agent_hooks::install_all_agent_hooks_for_current_exe();
         cx.set_app_identity(APP_ID, "Velocitty");
         let mut state = AppState::new();
