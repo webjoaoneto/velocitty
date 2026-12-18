@@ -1129,6 +1129,8 @@ impl TermTab {
         if let Some(text) = self.backend.selection_text()
             && !text.is_empty()
         {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            cx.write_to_primary(ClipboardItem::new_string(text.clone()));
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -1587,10 +1589,13 @@ impl TermTab {
         &mut self,
         event: &MouseUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
             self.is_selecting = false;
+            if self.settings.copy_on_select {
+                self.copy_selection(cx);
+            }
             return;
         }
         let was_pressed = self.mouse_pressed_button.take();
