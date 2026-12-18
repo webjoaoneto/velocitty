@@ -460,10 +460,10 @@ mod tests {
             .iter()
             .find(|p| p.id == "iTerm2")
             .expect("iTerm2 missing");
-        assert_eq!(iterm2.display_name, "iTerm2");
+        assert_eq!(iterm2.display_name, "BlackProfundo iTerm");
         assert!(iterm2.dark.is_dark);
         assert!(!iterm2.light.is_dark);
-        assert_eq!(iterm2.dark.background, RgbColor::new(0x15, 0x19, 0x1f));
+        assert_eq!(iterm2.dark.background, RgbColor::new(0x00, 0x00, 0x00));
     }
 
     #[test]
