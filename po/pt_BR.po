@@ -521,3 +521,6 @@ msgstr "Estilo escuro"
 #: velocitty/window.py:610
 msgid "Close Window?"
 msgstr "Fechar janela?"
+
+msgid "Copy text to the clipboard when selected"
+msgstr "Copiar texto para a área de transferência ao selecionar"

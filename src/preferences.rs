@@ -546,6 +546,21 @@ impl PreferencesWindow {
                     ))
                     .child(div().h(px(1.0)).bg(border))
                     .child(switch_row(
+                        "copy-on-select",
+                        tr("Copy text to the clipboard when selected"),
+                        None,
+                        settings.copy_on_select,
+                        fg,
+                        muted,
+                        accent,
+                        cx,
+                        |val, cx| {
+                            cx.global_mut::<AppState>().settings.copy_on_select = val;
+                            notify_all_windows_settings(cx);
+                        },
+                    ))
+                    .child(div().h(px(1.0)).bg(border))
+                    .child(switch_row(
                         "scroll-keystroke",
                         tr("Scroll to the bottom when you press a key"),
                         None,
