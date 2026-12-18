@@ -1,5 +1,5 @@
 [Palette]
-Name=iTerm2
+Name=BlackProfundo iTerm
 
 [Light]
 Foreground=#101010
@@ -35,7 +35,7 @@ Yellow=#C7A800
 
 [Dark]
 Foreground=#DCDCDC
-Background=#15191F
+Background=#000000
 Titlebar=#23262B
 Color1=#14191E
 Color2=#B43C2A
