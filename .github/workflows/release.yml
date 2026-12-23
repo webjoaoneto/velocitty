@@ -3,23 +3,182 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - 'v*.*.*'
   workflow_dispatch:
     inputs:
       tag:
         description: 'Release tag to publish (leave empty for build-only verification)'
         required: false
         type: string
+      draft:
+        description: 'Create release as draft'
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: 'Mark release as prerelease'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate:
+    name: Validate Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag, Cargo.toml version, and CHANGELOG.md
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+
+          cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ -z "$cargo_version" ]]; then
+            echo "::error::Failed to read package version from Cargo.toml"
+            exit 1
+          fi
+
+          if [[ -n "$tag" ]]; then
+            version="${tag#v}"
+            is_release="true"
+
+            if [[ "$version" != "$cargo_version" ]]; then
+              echo "::error::Tag version (${version}) does not match Cargo.toml version (${cargo_version})"
+              exit 1
+            fi
+
+            if [[ ! -f "CHANGELOG.md" ]]; then
+              echo "::error::CHANGELOG.md does not exist"
+              exit 1
+            fi
+
+            if ! python3 - "$version" <<'PY'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"^## \[{re.escape(version)}\]"
+          if not re.search(pattern, text, flags=re.MULTILINE):
+              sys.stderr.write(f"::error::CHANGELOG.md is missing heading '## [{version}]'\n")
+              sys.exit(1)
+          PY
+            then
+              exit 1
+            fi
+          else
+            version="$cargo_version"
+            is_release="false"
+          fi
+
+          prerelease="false"
+          if [[ "$INPUT_PRERELEASE" == "true" || "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "is_release=${is_release}"
+            echo "prerelease=${prerelease}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Validated metadata: tag='${tag}', version='${version}', is_release='${is_release}', prerelease='${prerelease}'"
+
+  macos:
+    name: macOS DMG (${{ matrix.arch }})
+    needs: [validate]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install librsvg
+        run: brew install librsvg
+
+      - name: Install Rust stable toolchain
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$MATRIX_TARGET"
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: macos-rel-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            macos-rel-${{ matrix.arch }}-
+
+      - name: Build macOS app bundle and DMG
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: ./build_mac.sh --target "$MATRIX_TARGET"
+
+      - name: Stage DMG artifacts
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          src="Velocitty-${VERSION}-darwin-${MATRIX_ARCH}.dmg"
+          if [[ ! -f "$src" ]]; then
+            echo "::error::Expected DMG artifact not found: ${src}"
+            exit 1
+          fi
+          cp -f "$src" "dist/${src}"
+          cp -f "$src" "dist/velocitty-darwin-${MATRIX_ARCH}.dmg"
+
+      - name: Upload macOS DMG artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: velocitty-macos-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
   fedora-rpm:
     name: Fedora RPM & Tarball (${{ matrix.arch }})
+    needs: [validate]
     strategy:
       fail-fast: false
       matrix:
@@ -73,8 +232,17 @@ jobs:
           if-no-files-found: error
 
   ubuntu-deb:
-    name: Debian/Ubuntu Package (x86_64)
-    runs-on: ubuntu-24.04
+    name: Debian/Ubuntu Package (${{ matrix.deb_arch }})
+    needs: [validate]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deb_arch: amd64
+            runner: ubuntu-24.04
+          - deb_arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -100,65 +268,240 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ubuntu24-rel-x86_64-${{ hashFiles('Cargo.lock') }}
+          key: ubuntu24-rel-${{ matrix.deb_arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ubuntu24-rel-x86_64-
+            ubuntu24-rel-${{ matrix.deb_arch }}-
 
       - name: Build .deb package
         run: ./build_linux.sh --no-rpm --no-tar
 
-      - name: Upload .deb artifact
+      - name: Create stable .deb alias
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          set -euo pipefail
+          src="dist/velocitty_${VERSION}_${DEB_ARCH}.deb"
+          if [[ ! -f "$src" ]]; then
+            echo "::error::Expected .deb artifact not found: ${src}"
+            exit 1
+          fi
+          cp -f "$src" "dist/velocitty-${DEB_ARCH}.deb"
+
+      - name: Upload .deb artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: velocitty-ubuntu-amd64
+          name: velocitty-ubuntu-${{ matrix.deb_arch }}
           path: dist/*.deb
+          if-no-files-found: error
+
+  windows:
+    name: Windows Archive (x86_64)
+    needs: [validate]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: windows-rel-x86_64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            windows-rel-x86_64-
+
+      - name: Build Windows release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package Windows ZIP archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $match = Select-String -Path 'Cargo.toml' -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+          if (-not $match) {
+            throw 'Failed to read package version from Cargo.toml'
+          }
+          $version = $match.Matches[0].Groups[1].Value
+          $bundleName = "Velocitty-$version-windows-x86_64"
+          $stageDir = Join-Path 'dist' $bundleName
+
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+          if (Test-Path $stageDir) {
+            Remove-Item -Recurse -Force $stageDir
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $binPath = 'target/x86_64-pc-windows-msvc/release/velocitty.exe'
+          if (-not (Test-Path $binPath)) {
+            throw "Compiled binary not found at $binPath"
+          }
+          Copy-Item $binPath -Destination (Join-Path $stageDir 'velocitty.exe')
+
+          if (Test-Path 'LICENSE') {
+            Copy-Item 'LICENSE' -Destination (Join-Path $stageDir 'LICENSE')
+          }
+          if (Test-Path 'LICENSES') {
+            Copy-Item 'LICENSES' -Destination (Join-Path $stageDir 'LICENSES') -Recurse
+          }
+
+          $zipPath = Join-Path 'dist' "$bundleName.zip"
+          $stableZipPath = Join-Path 'dist' 'velocitty-windows-x86_64.zip'
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          if (Test-Path $stableZipPath) { Remove-Item -Force $stableZipPath }
+
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath
+          Copy-Item $zipPath -Destination $stableZipPath
+
+      - name: Upload Windows ZIP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: velocitty-windows-x86_64
+          path: dist/*.zip
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
-    needs: [fedora-rpm, ubuntu-deb]
-    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    needs: [validate, macos, fedora-rpm, ubuntu-deb, windows]
+    if: needs.validate.outputs.is_release == 'true'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Generate SHA256SUMS.txt
         working-directory: release-assets
-        run: sha256sum * > SHA256SUMS.txt
-
-      - name: Resolve Release Tag
-        id: tag
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs -r sha256sum > /tmp/SHA256SUMS.txt
+          mv /tmp/SHA256SUMS.txt SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+
+      - name: Build release notes
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import textwrap
+
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          repo = "webjoaoneto/velocitty"
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          header_re = re.compile(rf"^## \[{re.escape(version)}\][^\n]*\n?", re.MULTILINE)
+          m = header_re.search(changelog)
+          if not m:
+              raise SystemExit(f"Could not find section '## [{version}]' in CHANGELOG.md")
+
+          start = m.start()
+          rest = changelog[m.end():]
+          boundary_re = re.compile(r"^(?:## \[|\[[^\]]+\]:\s*https?://)", re.MULTILINE)
+          bm = boundary_re.search(rest)
+          section = (changelog[start:m.end() + bm.start()] if bm else changelog[start:]).strip()
+
+          footer = textwrap.dedent(f"""\
+              ### Quick Install
+
+              **macOS** (`.dmg`):
+
+              ```bash
+              # Apple Silicon (arm64)
+              curl -fsSL -O {base_url}/velocitty-darwin-arm64.dmg
+
+              # Intel (x86_64)
+              curl -fsSL -O {base_url}/velocitty-darwin-x86_64.dmg
+              ```
+
+              **Fedora Linux** (`.rpm`):
+
+              ```bash
+              # x86_64
+              sudo dnf install -y {base_url}/velocitty-x86_64.rpm
+
+              # aarch64 (ARM64)
+              sudo dnf install -y {base_url}/velocitty-aarch64.rpm
+              ```
+
+              **Debian / Ubuntu** (`.deb`):
+
+              ```bash
+              # amd64 (x86_64)
+              curl -fsSL -o /tmp/velocitty.deb {base_url}/velocitty-amd64.deb && sudo apt-get install -y /tmp/velocitty.deb
+
+              # arm64 (aarch64)
+              curl -fsSL -o /tmp/velocitty.deb {base_url}/velocitty-arm64.deb && sudo apt-get install -y /tmp/velocitty.deb
+              ```
+
+              **Portable Linux** (`.tar.gz`, installs to `~/.local` without root):
+
+              ```bash
+              curl -fsSL https://raw.githubusercontent.com/{repo}/main/scripts/install-linux.sh | bash -s -- --tar --version {tag}
+              ```
+
+              **Windows** (`.zip`):
+
+              ```powershell
+              Invoke-WebRequest -Uri "{base_url}/velocitty-windows-x86_64.zip" -OutFile "velocitty-windows-x86_64.zip"
+              Expand-Archive -Path "velocitty-windows-x86_64.zip" -DestinationPath "."
+              ```
+
+              ### Verification
+
+              ```bash
+              # Verify SHA-256 checksums
+              curl -fsSL -O {base_url}/SHA256SUMS.txt
+              sha256sum -c --ignore-missing SHA256SUMS.txt
+
+              # Verify SLSA build provenance attestation
+              gh attestation verify <file> --repo {repo}
+              ```
+          """)
+
+          pathlib.Path("release-notes.md").write_text(f"{section}\n\n{footer}", encoding="utf-8")
+          PY
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.tag.outputs.name }}
-          name: Velocitty ${{ steps.tag.outputs.name }}
+          tag_name: ${{ needs.validate.outputs.tag }}
+          name: Velocitty ${{ needs.validate.outputs.tag }}
+          body_path: release-notes.md
           generate_release_notes: true
-          body: |
-            ### Quick Install on Fedora Linux
-
-            ```bash
-            # x86_64
-            sudo dnf install -y https://github.com/webjoaoneto/velocitty/releases/download/${{ steps.tag.outputs.name }}/velocitty-x86_64.rpm
-
-            # aarch64 (ARM64)
-            sudo dnf install -y https://github.com/webjoaoneto/velocitty/releases/download/${{ steps.tag.outputs.name }}/velocitty-aarch64.rpm
-            ```
-
-            Or install user-locally (`~/.local`) without root on any Linux distribution:
-
-            ```bash
-            curl -fsSL https://raw.githubusercontent.com/webjoaoneto/velocitty/main/scripts/install-linux.sh | bash -s -- --tar --version ${{ steps.tag.outputs.name }}
-            ```
+          draft: ${{ inputs.draft == true }}
+          prerelease: ${{ needs.validate.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.validate.outputs.prerelease == 'true' && 'false' || 'true' }}
           files: release-assets/*

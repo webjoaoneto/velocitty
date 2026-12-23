@@ -66,11 +66,37 @@ curl -fsSL https://raw.githubusercontent.com/webjoaoneto/velocitty/main/scripts/
 
 ### Debian / Ubuntu
 
-Download `velocitty_<version>_amd64.deb` from [GitHub Releases](https://github.com/webjoaoneto/velocitty/releases/latest) and install:
+Download `velocitty-amd64.deb` or `velocitty-arm64.deb` (or the versioned `velocitty_<version>_amd64.deb` / `velocitty_<version>_arm64.deb` packages) from [GitHub Releases](https://github.com/webjoaoneto/velocitty/releases/latest) and install:
 
 ```bash
+# amd64 (x86_64)
+sudo apt install ./velocitty-amd64.deb
+
+# arm64 (aarch64)
+sudo apt install ./velocitty-arm64.deb
+
+# Or install a versioned package
 sudo apt install ./velocitty_*_amd64.deb
 ```
+
+### macOS (Apple Silicon & Intel `.dmg`)
+
+Download the `.dmg` matching your architecture from [GitHub Releases](https://github.com/webjoaoneto/velocitty/releases/latest):
+
+- **Apple Silicon (`arm64`)**: `velocitty-darwin-arm64.dmg`
+- **Intel (`x86_64`)**: `velocitty-darwin-x86_64.dmg`
+
+Open the `.dmg` and drag **Velocitty.app** into **Applications**.
+
+> Note: Builds are ad-hoc signed rather than Apple-notarized. If macOS Gatekeeper blocks launch, clear the quarantine attribute:
+>
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Velocitty.app
+> ```
+
+### Windows (`x86_64` `.zip`)
+
+Download `velocitty-windows-x86_64.zip` from [GitHub Releases](https://github.com/webjoaoneto/velocitty/releases/latest), extract it to a folder of your choice, and run `velocitty.exe`.
 
 ---
 
@@ -179,6 +205,16 @@ velocitty [OPTIONS] [-- COMMAND...]
 
 ---
 
+## Documentation & Contributing
+
+- [CHANGELOG.md](CHANGELOG.md) — release history and notable changes
+- [CONTRIBUTING.md](CONTRIBUTING.md) — build prerequisites, checks, and PR guidelines
+- [SECURITY.md](SECURITY.md) — supported versions and private vulnerability reporting
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — community guidelines
+- [CONTEXT.md](CONTEXT.md) — canonical domain terminology
+
+---
+
 ## License
 
-Licensed under **GPL-3.0-or-later** — see [LICENSES/](LICENSES/).
+Licensed under **GPL-3.0-or-later** — see [LICENSE](LICENSE) and [LICENSES/](LICENSES/).
