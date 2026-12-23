@@ -1,3 +1,5 @@
+//! Sidebar panel listing AI contexts, sessions and skills.
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -59,6 +61,7 @@ struct SidebarSessionItem {
     pinned: bool,
     subtopic: Option<String>,
     agent_profile: Option<AgentProfile>,
+    context_pct: Option<u8>,
     activity: AgentActivity,
     pane_count: usize,
     context_id: Option<String>,
@@ -1143,6 +1146,7 @@ impl TermWindow {
         let selected_agent = self.ai_panel.selected_agent;
         let skills_open = self.ai_panel.skills_section_open;
         let active_tab_id = self.visible_current_tab(cx).map(|t| t.read(cx).id);
+        let show_footer = cx.global::<AppState>().settings.show_agent_footer;
 
         let all_sessions: Vec<SidebarSessionItem> = self
             .tabs
@@ -1171,6 +1175,7 @@ impl TermWindow {
                     pinned: tab.pinned,
                     subtopic: tab.subtopic.clone(),
                     agent_profile: tab.agent_profile,
+                    context_pct: tab.context_pct().filter(|_| show_footer),
                     activity: self.tab_aggregated_activity(entity, cx),
                     pane_count: self.pane_count_for_tab(tab.id),
                     context_id: tab.ai_context_id.clone(),
@@ -2730,23 +2735,28 @@ impl TermWindow {
                     .truncate()
                     .child(item.title),
             )
-            .when_some(item.activity.label(), |d, label| {
-                let (pill_bg, pill_fg) = match item.activity {
-                    AgentActivity::Working => (working_col.opacity(0.24), fg),
-                    AgentActivity::Waiting => (waiting_col.opacity(0.24), fg),
-                    AgentActivity::Done => (done_col.opacity(0.20), done_col),
-                    AgentActivity::Error => (error_col.opacity(0.24), error_col),
-                    AgentActivity::Idle => (fg.opacity(0.10), fg),
+            // Right-aligned: context pie (1/8 steps) then agent icon. No text.
+            .when_some(item.context_pct, |d, pct| {
+                let pie_col = match pct {
+                    0..=59 => done_col,
+                    60..=84 => waiting_col,
+                    _ => error_col,
                 };
                 d.child(
-                    div()
-                        .px_1()
-                        .rounded_sm()
-                        .bg(pill_bg)
-                        .text_size(px(8.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(pill_fg)
-                        .child(label),
+                    svg()
+                        .path(format!("icons/pie-{}.svg", (u32::from(pct) * 8 + 50) / 100))
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(pie_col),
+                )
+            })
+            .when_some(item.agent_profile, |d, agent| {
+                d.child(
+                    svg()
+                        .path(format!("icons/agent-{}.svg", agent.id()))
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(fg.opacity(0.7)),
                 )
             })
             .when(item.pane_count > 1, |d| {

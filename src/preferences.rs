@@ -1,3 +1,5 @@
+//! Preferences, shortcuts and about windows.
+
 use gpui::{
     Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, SharedString, Window,
     WindowAppearance, div, font, prelude::*, px, rgb, svg,
@@ -471,6 +473,23 @@ impl PreferencesWindow {
                         cx,
                         |val, cx| {
                             cx.global_mut::<AppState>().settings.highlight_running = val;
+                            notify_all_windows_settings(cx);
+                        },
+                    ))
+                    .child(div().h(px(1.0)).bg(border))
+                    .child(switch_row(
+                        "show-agent-footer",
+                        tr("Show Agent Footer"),
+                        Some(tr(
+                            "Footer with state, model and token usage of the active agent",
+                        )),
+                        settings.show_agent_footer,
+                        fg,
+                        muted,
+                        accent,
+                        cx,
+                        |val, cx| {
+                            cx.global_mut::<AppState>().settings.show_agent_footer = val;
                             notify_all_windows_settings(cx);
                         },
                     ))

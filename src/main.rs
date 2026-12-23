@@ -1,3 +1,6 @@
+//! Entry point: app setup, panic hook, window bootstrap.
+
+mod agent_footer;
 mod agent_hooks;
 mod ai_contexts;
 mod ai_contexts_view;
@@ -205,7 +208,36 @@ fn open_startup_tabs_window(cx: &mut App) -> bool {
     true
 }
 
+/// Appends every panic (message, location, thread, backtrace) to `<state_dir>/panic.log`.
+/// Needed because panics inside AppKit callbacks abort the process with no output.
+fn install_panic_log() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let dir = config::state_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("panic.log"))
+        {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let _ = writeln!(
+                f,
+                "---- unix_time={secs} version={} thread={:?}\n{info}\n{}\n",
+                env!("CARGO_PKG_VERSION"),
+                std::thread::current().name(),
+                std::backtrace::Backtrace::force_capture(),
+            );
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() {
+    install_panic_log();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("agent-hook") {
         std::process::exit(agent_hooks::run_agent_hook_cli(&args));

@@ -1,3 +1,5 @@
+//! Terminal tab view: rendering, input, agent activity and footer.
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,6 +20,7 @@ use gpui::{
 };
 use regex::Regex;
 
+use crate::agent_footer::{TranscriptStats, fmt_tokens};
 use crate::agent_hooks::{
     ENV_STATUS_FILE, ENV_TAB_ID, HookActivityState, cleanup_tab_hook_status, read_tab_hook_status,
     status_file_for_tab,
@@ -316,6 +319,9 @@ pub struct TermTab {
     hook_status_path: PathBuf,
     hook_status_mtime: Option<SystemTime>,
     hook_activity: Option<AgentActivity>,
+    footer_transcript: Option<String>,
+    footer_model: Option<String>,
+    footer_stats: TranscriptStats,
     pub needs_attention: bool,
     pub used: bool,
     pub shell_exited: bool,
@@ -518,6 +524,9 @@ impl TermTab {
             hook_status_path,
             hook_status_mtime: None,
             hook_activity: None,
+            footer_transcript: None,
+            footer_model: None,
+            footer_stats: TranscriptStats::default(),
             needs_attention: false,
             used: false,
             shell_exited: false,
@@ -794,6 +803,8 @@ impl TermTab {
         if let Some(payload) = read_tab_hook_status(&self.hook_status_path) {
             self.hook_status_mtime = modified;
             self.hook_activity = Some(payload.state.into());
+            self.footer_transcript = payload.transcript_path.clone();
+            self.footer_model = payload.model.clone();
             if let Some(sid) = payload.session_id
                 && self.agent_session_id.as_deref() != Some(sid.as_str())
             {
@@ -846,11 +857,61 @@ impl TermTab {
             approval_prompt,
             just_submitted,
         );
+        let footer_path = match (self.agent_profile, &self.agent_session_id) {
+            (Some(AgentProfile::Copilot), Some(sid)) => Some(
+                home_dir()
+                    .join(".copilot/session-state")
+                    .join(sid)
+                    .join("events.jsonl")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            _ => self.footer_transcript.clone(),
+        };
+        let footer_changed = self.settings.show_agent_footer
+            && footer_path
+                .as_deref()
+                .is_some_and(|p| self.footer_stats.refresh(p));
         if next != self.activity {
             self.activity = next;
             cx.emit(TermTabEvent::StateChanged);
             cx.notify();
+        } else if footer_changed {
+            cx.notify();
         }
+    }
+
+    pub fn context_pct(&self) -> Option<u8> {
+        self.footer_stats.context_pct()
+    }
+
+    /// One-line summary for the footer, or None when no agent is detected in this tab.
+    fn footer_parts(&self) -> Option<Vec<String>> {
+        let agent = self.agent_profile?;
+        let mut parts = vec![agent.label().to_string()];
+        if let Some(state) = self.activity.label() {
+            parts.push(state.to_string());
+        }
+        if let Some(model) = self
+            .footer_stats
+            .model
+            .as_ref()
+            .or(self.footer_model.as_ref())
+        {
+            parts.push(model.clone());
+        }
+        let ctx = self.footer_stats.context_tokens;
+        if ctx > 0 {
+            let limit = self.footer_stats.context_limit();
+            parts.push(format!(
+                "ctx {} / {} ({}%)",
+                fmt_tokens(ctx),
+                fmt_tokens(limit),
+                (ctx * 100 / limit).min(100)
+            ));
+            parts.push(format!("session {}", fmt_tokens(self.footer_stats.session_tokens())));
+        }
+        Some(parts)
     }
 
     fn toggle_cursor_blink(&mut self, cx: &mut Context<Self>) {
@@ -1207,7 +1268,7 @@ impl TermTab {
         let error = self.search_error;
         // Defer so on_change/on_submit callbacks from TextInput don't re-entrantly borrow search_input.
         cx.defer(move |cx| {
-            let _ = search_input.update(cx, |input, cx| {
+            search_input.update(cx, |input, cx| {
                 if input.error != error {
                     input.error = error;
                     cx.notify();
@@ -2511,6 +2572,27 @@ impl Render for TermTab {
                         )
                     }),
             )
+            .when_some(
+                self.footer_parts().filter(|_| self.settings.show_agent_footer),
+                |d, parts| {
+                    d.child(
+                        div()
+                            .id("agent-footer")
+                            .w_full()
+                            .flex_none()
+                            .h(px(22.0))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .border_t_1()
+                            .border_color(fg.opacity(0.10))
+                            .text_xs()
+                            .text_color(fg.opacity(0.6))
+                            .children(parts),
+                    )
+                },
+            )
             .when(self.search_open, |d| d.child(self.render_search_bar(cx)))
             .when_some(self.context_menu.clone(), |d, menu| {
                 d.child(self.render_context_menu(&menu, cx))
@@ -2825,7 +2907,9 @@ pub(crate) fn extract_local_file_link(
                 '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | '`'
             )
     };
-    let start = row_str[..=target_byte]
+    // `..=target_byte` would cut a multibyte char (e.g. box-drawing '─') in half.
+    let target_end = target_byte + row_str[target_byte..].chars().next()?.len_utf8();
+    let start = row_str[..target_end]
         .char_indices()
         .rev()
         .find(|(_, ch)| is_delim(*ch))
@@ -2886,8 +2970,8 @@ fn encode_keystroke_for_os(
         };
     }
 
-    if mods.control && !mods.platform {
-        if key.len() == 1 {
+    if mods.control && !mods.platform
+        && key.len() == 1 {
             let b = key.as_bytes()[0];
             let ctrl_byte = match b {
                 b'a'..=b'z' => Some(b - b'a' + 1),
@@ -2908,7 +2992,6 @@ fn encode_keystroke_for_os(
                 };
             }
         }
-    }
 
     let csi_dir = |letter: u8| -> Vec<u8> {
         if mod_param > 1 {
@@ -3270,6 +3353,16 @@ mod tests {
         .unwrap();
         assert!(utf8.starts_with(b"\x1b[M"));
         assert!(utf8.len() > 6);
+    }
+
+    #[test]
+    fn local_file_link_on_multibyte_chars_does_not_panic() {
+        // Box-drawing chars are 3 bytes; hovering the first byte of one used to split it.
+        let line = "┌──────┐ src/x.rs";
+        let cwd = std::env::temp_dir();
+        for (i, _) in line.char_indices() {
+            let _ = extract_local_file_link(line, i, &cwd);
+        }
     }
 
     #[test]

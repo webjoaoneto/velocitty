@@ -33,3 +33,7 @@ libc = "0.2"
 
 [dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }
+
+[profile.release]
+# line tables so panic.log backtraces show file:line
+debug = "line-tables-only"

@@ -1,3 +1,5 @@
+//! Installs and reads agent hook status files (Claude, Copilot, OpenCode, Antigravity) used by the sidebar.
+
 use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -34,6 +36,11 @@ pub struct HookStatusPayload {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_hint: Option<String>,
+    /// Claude Code sends this on every hook event; used by the agent footer for token stats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 pub fn status_file_for_tab(tab_id: u64) -> PathBuf {
@@ -244,6 +251,8 @@ pub fn run_agent_hook_cli(args: &[String]) -> i32 {
         let existing_title = prev.as_ref().and_then(|p| p.prompt_title.clone());
         let existing_session_id = prev.as_ref().and_then(|p| p.session_id.clone());
         let existing_agent_hint = prev.as_ref().and_then(|p| p.agent_hint.clone());
+        let existing_transcript = prev.as_ref().and_then(|p| p.transcript_path.clone());
+        let existing_model = prev.as_ref().and_then(|p| p.model.clone());
         let lower_event = event_name.trim().to_ascii_lowercase();
         let prompt_title = if lower_event == "sessionstart" {
             None
@@ -272,6 +281,18 @@ pub fn run_agent_hook_cli(args: &[String]) -> i32 {
             prompt_title,
             session_id,
             agent_hint,
+            transcript_path: parsed
+                .as_ref()
+                .and_then(|v| v.get("transcript_path"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(existing_transcript),
+            model: parsed
+                .as_ref()
+                .and_then(|v| v.get("model"))
+                .and_then(|m| m.as_str().or_else(|| m.get("id").and_then(Value::as_str)))
+                .map(str::to_string)
+                .or(existing_model),
         };
         let _ = atomic_write_json_pid(status_path, &payload);
     }
@@ -682,6 +703,8 @@ mod tests {
             prompt_title: Some("Container SSH host para Podman".to_string()),
             session_id: Some("sess-xyz-123".to_string()),
             agent_hint: Some("claude".to_string()),
+            transcript_path: None,
+            model: None,
         };
         atomic_write_json_pid(&path, &payload).expect("write status");
         assert_eq!(read_tab_hook_status(&path), Some(payload));

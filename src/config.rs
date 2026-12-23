@@ -1,3 +1,5 @@
+//! Settings load/save (settings.json) and color scheme types.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -58,6 +60,7 @@ pub struct Settings {
     pub tab_folders: u8,
     pub prompt_folders: u8,
     pub highlight_running: bool,
+    pub show_agent_footer: bool,
     pub highlight_sessions: bool,
     pub use_system_font: bool,
     pub font_family: String,
@@ -95,6 +98,7 @@ impl Default for Settings {
             tab_folders: 1,
             prompt_folders: 3,
             highlight_running: true,
+            show_agent_footer: true,
             highlight_sessions: true,
             use_system_font: false,
             font_family: default_monospace_family().to_string(),

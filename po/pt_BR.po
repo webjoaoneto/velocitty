@@ -524,3 +524,9 @@ msgstr "Fechar janela?"
 
 msgid "Copy text to the clipboard when selected"
 msgstr "Copiar texto para a área de transferência ao selecionar"
+
+msgid "Show Agent Footer"
+msgstr "Mostrar Rodapé do Agente"
+
+msgid "Footer with state, model and token usage of the active agent"
+msgstr "Rodapé com estado, modelo e uso de tokens do agente ativo"

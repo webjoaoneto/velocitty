@@ -1,3 +1,5 @@
+//! Embedded assets (icons, fonts) served to gpui.
+
 use std::borrow::Cow;
 
 use anyhow::Result;
@@ -6,6 +8,19 @@ use gpui::{AssetSource, SharedString};
 pub struct VelocittyAssets;
 
 const ICONS: &[(&str, &[u8])] = &[
+    ("icons/pie-0.svg", include_bytes!("../data/icons/pie-0.svg")),
+    ("icons/pie-1.svg", include_bytes!("../data/icons/pie-1.svg")),
+    ("icons/pie-2.svg", include_bytes!("../data/icons/pie-2.svg")),
+    ("icons/pie-3.svg", include_bytes!("../data/icons/pie-3.svg")),
+    ("icons/pie-4.svg", include_bytes!("../data/icons/pie-4.svg")),
+    ("icons/pie-5.svg", include_bytes!("../data/icons/pie-5.svg")),
+    ("icons/pie-6.svg", include_bytes!("../data/icons/pie-6.svg")),
+    ("icons/pie-7.svg", include_bytes!("../data/icons/pie-7.svg")),
+    ("icons/pie-8.svg", include_bytes!("../data/icons/pie-8.svg")),
+    ("icons/agent-claude.svg", include_bytes!("../data/icons/agent-claude.svg")),
+    ("icons/agent-copilot.svg", include_bytes!("../data/icons/agent-copilot.svg")),
+    ("icons/agent-agy.svg", include_bytes!("../data/icons/agent-agy.svg")),
+    ("icons/agent-opencode.svg", include_bytes!("../data/icons/agent-opencode.svg")),
     ("icons/velocitty.svg", include_bytes!("../data/velocitty.svg")),
     (
         "icons/tab-new.svg",
