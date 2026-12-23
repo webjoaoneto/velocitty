@@ -108,11 +108,11 @@ Download `velocitty-windows-x86_64.zip` from [GitHub Releases](https://github.co
   - **Resizable layout**: drag the vertical handle to resize the sidebar (`200px`–`520px`) and the horizontal handle to resize the `SKILLS` panel (`110px`–`460px`).
   - **Right-click context menus** on Hubs, sessions, and skills for custom colors, ordering, pin/unpin, rename, split, detach/reattach, and revealing folders.
 - **Live Agent Activity & AI-Inferred Tab Titles**:
-  - Tracks `Working`, `Waiting`, `Done`, and `Idle` states with iTerm2-style visual cues and hook integration for `claude`, `agy`, and `copilot`.
+  - Tracks `Working`, `Waiting`, `Done`, and `Idle` states with iTerm2-style visual cues and hook integration for `claude`, `agy`, `copilot`, and `opencode` (via an auto-installed plugin).
   - Automatically adopts concise topic titles emitted by agents while keeping manual renames pinned.
 - **Foldered Skills & Quick Launcher (`F6` / `Cmd+Shift+S` / `Ctrl+Shift+S`)**:
-  - Discovers `SKILL.md` skills organized into collapsible folders by scope (**Project / Hub** > **Shared-Hub** > **Global** `~/.agents/skills`, `~/.claude/skills`).
-  - Switch between **`agy`**, **`claude`**, and **`copilot`** (`opencode` supported via CLI/config).
+  - Discovers `SKILL.md` skills organized into collapsible folders by scope (**Project / Hub** > **Shared-Hub** > **Global** `~/.agents/skills`, `~/.claude/skills`, `~/.config/opencode/skills`).
+  - Switch between **`agy`**, **`claude`**, **`copilot`**, and **`opencode`**.
   - Supports **`No Gatilho`** mode (opens the agent and stages the skill prompt as an editable bracketed-paste draft) or **`Immediate`** mode (`▶` / `Shift+Enter`).
 - **Canvas Tabs, Resizable Splits & Detach / Reattach**:
   - **Vertical & horizontal splits** (`Cmd+D` / `Cmd+Shift+D` on macOS, `Ctrl+Shift+D` / `Ctrl+Shift+E` on Linux) with **draggable split dividers** (double-click to reset `50/50`) and **2D directional pane focus** (`Cmd+Alt+Arrows` / `Ctrl+Alt+Arrows`).

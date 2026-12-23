@@ -21,7 +21,8 @@ pub enum AgentProfile {
 }
 
 impl AgentProfile {
-    pub const PRIMARY_SKILL_AGENTS: [Self; 3] = [Self::Agy, Self::Claude, Self::Copilot];
+    pub const PRIMARY_SKILL_AGENTS: [Self; 4] =
+        [Self::Agy, Self::Claude, Self::Copilot, Self::OpenCode];
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -50,7 +51,8 @@ impl AgentProfile {
         match self {
             Self::Agy => Self::Claude,
             Self::Claude => Self::Copilot,
-            Self::Copilot | Self::OpenCode => Self::Agy,
+            Self::Copilot => Self::OpenCode,
+            Self::OpenCode => Self::Agy,
         }
     }
 }
@@ -717,7 +719,11 @@ impl AvailableAgents {
 }
 
 pub fn default_global_skill_roots(home: &Path) -> Vec<PathBuf> {
-    vec![home.join(".agents/skills"), home.join(".claude/skills")]
+    vec![
+        home.join(".agents/skills"),
+        home.join(".claude/skills"),
+        home.join(".config/opencode/skills"),
+    ]
 }
 
 pub fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
@@ -816,6 +822,7 @@ pub fn discover_skills_for_context(
         for rel in [
             ".agents/skills",
             ".claude/skills",
+            ".opencode/skills",
             "skills",
             "harness/.claude/skills",
         ] {
@@ -916,7 +923,7 @@ pub fn build_launch_spec(
                 AgentProfile::Agy => format!("agy -i {quoted_prompt}"),
                 AgentProfile::Claude => format!("claude {quoted_prompt}"),
                 AgentProfile::Copilot => format!("copilot -i {quoted_prompt}"),
-                AgentProfile::OpenCode => format!("opencode --prompt {quoted_prompt}"),
+                AgentProfile::OpenCode => format!("opencode --standalone --prompt {quoted_prompt}"),
             };
             (cmd, None)
         }
@@ -1005,7 +1012,7 @@ pub fn build_agent_bare_command(agent: AgentProfile) -> String {
         AgentProfile::Agy => "agy".to_string(),
         AgentProfile::Claude => "claude".to_string(),
         AgentProfile::Copilot => "copilot".to_string(),
-        AgentProfile::OpenCode => "opencode".to_string(),
+        AgentProfile::OpenCode => "opencode --standalone".to_string(),
     }
 }
 
@@ -1227,7 +1234,10 @@ mod tests {
             AgentProfile::Claude.cycle_skill_agent(),
             AgentProfile::Copilot
         );
-        assert_eq!(AgentProfile::Copilot.cycle_skill_agent(), AgentProfile::Agy);
+        assert_eq!(
+            AgentProfile::Copilot.cycle_skill_agent(),
+            AgentProfile::OpenCode
+        );
         assert_eq!(
             AgentProfile::OpenCode.cycle_skill_agent(),
             AgentProfile::Agy
