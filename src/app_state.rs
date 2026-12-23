@@ -1,3 +1,5 @@
+//! Global app state, gpui actions and window spawning helpers.
+
 use std::path::PathBuf;
 
 use gpui::{
@@ -187,7 +189,7 @@ pub fn notify_all_windows_settings(cx: &mut App) {
         let (weak_windows, prefs) = {
             let state = cx.global_mut::<AppState>();
             state.prune_windows();
-            (state.windows.clone(), state.preferences_window.clone())
+            (state.windows.clone(), state.preferences_window)
         };
         for weak in weak_windows {
             let _ = weak.update(cx, |win, cx| {
@@ -271,7 +273,7 @@ pub fn activate_and_deminiaturize(window: &mut gpui::Window) {
 }
 
 pub fn open_preferences_window(cx: &mut App) {
-    if let Some(handle) = cx.global::<AppState>().preferences_window.clone()
+    if let Some(handle) = cx.global::<AppState>().preferences_window
         && handle
             .update(cx, |_, window, _| {
                 activate_and_deminiaturize(window);
@@ -303,7 +305,7 @@ pub fn open_preferences_window(cx: &mut App) {
     );
     cx.spawn(async move |cx| {
         if let Ok(handle) = task.await {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 cx.global_mut::<AppState>().preferences_window = Some(handle);
             });
         }
@@ -312,7 +314,7 @@ pub fn open_preferences_window(cx: &mut App) {
 }
 
 pub fn open_shortcuts_window(cx: &mut App) {
-    if let Some(handle) = cx.global::<AppState>().shortcuts_window.clone()
+    if let Some(handle) = cx.global::<AppState>().shortcuts_window
         && handle
             .update(cx, |_, window, _| {
                 activate_and_deminiaturize(window);
@@ -336,7 +338,7 @@ pub fn open_shortcuts_window(cx: &mut App) {
     );
     cx.spawn(async move |cx| {
         if let Ok(handle) = task.await {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 cx.global_mut::<AppState>().shortcuts_window = Some(handle);
             });
         }
@@ -345,7 +347,7 @@ pub fn open_shortcuts_window(cx: &mut App) {
 }
 
 pub fn open_about_window(cx: &mut App) {
-    if let Some(handle) = cx.global::<AppState>().about_window.clone()
+    if let Some(handle) = cx.global::<AppState>().about_window
         && handle
             .update(cx, |_, window, _| {
                 activate_and_deminiaturize(window);
@@ -369,7 +371,7 @@ pub fn open_about_window(cx: &mut App) {
     );
     cx.spawn(async move |cx| {
         if let Ok(handle) = task.await {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 cx.global_mut::<AppState>().about_window = Some(handle);
             });
         }

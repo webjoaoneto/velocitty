@@ -1,3 +1,5 @@
+//! Color palettes and custom color handling.
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;

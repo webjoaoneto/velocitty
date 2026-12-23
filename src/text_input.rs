@@ -1,3 +1,5 @@
+//! Single-line text input widget.
+
 use crate::app_state::{CopyAction, PasteAction, SelectAllAction};
 use std::ops::Range;
 

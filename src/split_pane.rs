@@ -1,3 +1,5 @@
+//! Split pane tree model for a tab.
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitAxis {
     /// Side-by-side panes arranged horizontally (`flex_row`).

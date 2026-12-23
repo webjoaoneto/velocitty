@@ -1,3 +1,5 @@
+//! Persistence of custom tab entries.
+
 use std::fs;
 use std::path::PathBuf;
 

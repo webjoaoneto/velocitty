@@ -1,3 +1,5 @@
+//! Small modal dialogs.
+
 use gpui::{
     Context, FocusHandle, Focusable, KeyDownEvent, Window, WindowAppearance, div, img, prelude::*,
     px,

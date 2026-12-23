@@ -1,3 +1,5 @@
+//! PTY and terminal emulator backend.
+
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;

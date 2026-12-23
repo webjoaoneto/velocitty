@@ -1,3 +1,5 @@
+//! Shell detection and session kinds.
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};

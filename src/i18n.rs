@@ -1,3 +1,5 @@
+//! Translation lookup from the bundled .po catalogs.
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 

@@ -1,3 +1,5 @@
+//! Persisted workspace AI session history (workspace_sessions.json).
+
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs;

@@ -1,3 +1,5 @@
+//! Font discovery and registration.
+
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
