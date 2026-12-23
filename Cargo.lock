@@ -5754,7 +5754,7 @@ dependencies = [
 
 [[package]]
 name = "velocitty"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
