@@ -6034,6 +6034,13 @@ mod e2e_tests {
                 })
                 .unwrap();
 
+        // Register this window in AppState.windows (just like the real app) so
+        // collect_all_live_workspace_session_ids must skip self without double_lease_panic.
+        let self_weak = window.entity(&vcx).expect("window entity").downgrade();
+        vcx.update(|_, cx| {
+            cx.global_mut::<AppState>().windows.push(self_weak);
+        });
+
         // Trigger 24h auto-archive sweep
         let archived = window
             .update(&mut vcx, |win, window, cx| {

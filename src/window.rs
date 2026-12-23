@@ -1530,8 +1530,9 @@ impl TermWindow {
 
     pub(crate) fn collect_all_live_workspace_session_ids(
         &self,
-        cx: &mut gpui::App,
+        cx: &Context<Self>,
     ) -> HashSet<String> {
+        let self_entity_id = cx.entity_id();
         let mut live_ids: HashSet<String> = self
             .tabs
             .iter()
@@ -1539,10 +1540,10 @@ impl TermWindow {
             .collect();
         let windows = cx.global::<AppState>().windows.clone();
         for weak in windows {
+            if weak.entity_id() == self_entity_id {
+                continue;
+            }
             let _ = weak.read_with(cx, |win, cx| {
-                if win.id == self.id {
-                    return;
-                }
                 for tab in &win.tabs {
                     if let Some(ws_id) = tab.read(cx).workspace_session_id.clone() {
                         live_ids.insert(ws_id);
