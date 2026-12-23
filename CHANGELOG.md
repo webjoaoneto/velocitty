@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **OpenCode support**: `opencode` joins the sidebar/skill launcher agents; a `velocitty-status` plugin (auto-installed in `~/.config/opencode/plugins/`) feeds tab activity, prompt titles, session resume (`--session`) and footer token stats. Velocitty launches it with `--standalone` so the plugin sees the tab.
+
 ## [2.2.0] - 2026-12-23
 
 ### Added

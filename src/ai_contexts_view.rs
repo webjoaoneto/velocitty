@@ -3700,7 +3700,7 @@ impl TermWindow {
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(muted)
-                                    .child("Tab: switch AI (agy/claude/copilot) · Enter: open AI with draft · Shift+Enter: run immediately · Esc: close"),
+                                    .child("Tab: switch AI (agy/claude/copilot/opencode) · Enter: open AI with draft · Shift+Enter: run immediately · Esc: close"),
                             )
                             .child(
                                 div()

@@ -102,7 +102,11 @@ pub fn build_resume_command(
             Some(format!("copilot --resume {quoted}"))
         }
         (AgentProfile::Copilot, None) => Some("copilot --continue".to_string()),
-        (AgentProfile::OpenCode, _) => Some("opencode --continue".to_string()),
+        (AgentProfile::OpenCode, Some(id)) => {
+            let quoted = quote_shell_path(Path::new(id));
+            Some(format!("opencode --standalone --session {quoted}"))
+        }
+        (AgentProfile::OpenCode, None) => Some("opencode --standalone --continue".to_string()),
     }
 }
 
@@ -369,6 +373,14 @@ mod tests {
         assert_eq!(
             build_resume_command(Some(AgentProfile::Copilot), Some("ses-7"), false),
             Some("copilot --resume 'ses-7'".to_string())
+        );
+        assert_eq!(
+            build_resume_command(Some(AgentProfile::OpenCode), Some("ses_abc"), false),
+            Some("opencode --standalone --session 'ses_abc'".to_string())
+        );
+        assert_eq!(
+            build_resume_command(Some(AgentProfile::OpenCode), None, false),
+            Some("opencode --standalone --continue".to_string())
         );
         assert_eq!(build_resume_command(None, Some("ignored"), false), None);
     }
