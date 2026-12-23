@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-23
+
+### Added
+
+- **Separated Sessions Sidebar (`Open` | `Pinned` | `History`)**: Moved sessions into a dedicated top panel with segmented tabs and a resizable horizontal divider (`sessions_height`, clamped to viewport height so Contexts stay usable on smaller windows).
+- **24h Auto-Archive & Bounded History**: Tracks real `last_active_at_ms` across split panes (updated on user input, tab focus, meaningful state transitions, and agent detection). Idle unpinned non-busy sessions older than 24h are archived automatically every 60s (preserving active, `Working`/`Waiting`/`Error`, pinned, and last remaining tabs). History is capped at **30 sessions / 14 days** with a **Clear History** button; pinned sessions never expire.
+- **Pin Workflow & Subtopic Grouping**: Pinning a session moves it exclusively into the **Pinned** tab (zero duplicates in **Open**), grouped by subtopic with an activity dot on the tab when a pinned agent is running. Pure unpinned/unrenamed shells no longer pollute **History**.
+- **Multi-Window Safe Pruning**: History pruning and clearing collect live `workspace_session_id`s across all open windows.
+- **Optional Skills Panel (`Show Skills Panel in Sidebar`)**: Skills panel is now hidden by default (`show_skills_sidebar = false`) with a Preferences toggle (`pt_BR` translations included). Skill Launcher (`F6` / `Cmd+Shift+S` / `Ctrl+Shift+S`) and menu stay available and scan skills on demand (tracking `skills_context_id` so context switches refresh cleanly).
+
+### Changed
+
+- **Clean Contexts Launcher**: Removed nested session rows from Contexts and removed the old top `★ PINNED` strip. Clicking a Context toggles a filter chip on the Sessions area above, and clicking a session no longer silently activates a context filter.
+- Aligned dormant/history session rows to use agent SVG icons, relative age badges, and optional context chips; segmented tab labels stay single-line at narrow sidebar widths.
+
+### Fixed
+
+- Normalized empty `context_id == ""` to `None` in memory across resume, customize popover, and context menus so general pinned/renamed shells do not corrupt filtering or merge unrelated subtopics.
+- Prevented ghost `pinned: true` records when unpinning dormant pure shell sessions (`toggle_pin` removes non-persistable records).
+- Preserved `existing.last_active_at_ms` during `upsert` when incoming timestamps are `0`, and removed implicit `upsert` pruning without a live session set.
+- Fixed Context row open badge counting live pinned sessions instead of matching the `Open (N)` tab.
+- Checked per-pane activity directly in `is_tab_busy` so `Error` never masks `Working`/`Waiting` in split tabs.
+
 ## [2.2.0] - 2026-12-23
 
 ### Added
@@ -51,7 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linux and macOS packaging scripts and client-side decorations on Linux.
 - Dynamic color palettes and preferences theme synchronization.
 
-[Unreleased]: https://github.com/webjoaoneto/velocitty/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/webjoaoneto/velocitty/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/webjoaoneto/velocitty/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/webjoaoneto/velocitty/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/webjoaoneto/velocitty/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/webjoaoneto/velocitty/releases/tag/v2.0.0
