@@ -530,3 +530,9 @@ msgstr "Mostrar Rodapé do Agente"
 
 msgid "Footer with state, model and token usage of the active agent"
 msgstr "Rodapé com estado, modelo e uso de tokens do agente ativo"
+
+msgid "Show Skills Panel in Sidebar"
+msgstr "Mostrar painel de Skills na sidebar"
+
+msgid "Display the collapsible Skills panel at the bottom of the sidebar"
+msgstr "Exibir o painel recolhível de Skills na parte inferior da sidebar"

@@ -14,7 +14,7 @@ use crate::ai_contexts::{
     ContextOrderOp, DiscoveredContext, DiscoveredSkill, TriggerMode, build_agent_bare_command,
     discover_catalog, resolve_cli_context,
 };
-use crate::ai_contexts_view::AiContextsPanelState;
+use crate::ai_contexts_view::{AiContextsPanelState, SidebarSessionsTab};
 use crate::app_state::{
     AppState, CloseTab, CopyAction, CustomizeTab, DetachTabToWindow, FindAction,
     FocusContextSearch, FocusNextPane, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp,
@@ -37,8 +37,8 @@ use crate::split_pane::{PaneDirection, SplitAxis, SplitNode, TabSplitState};
 use crate::terminal_view::{AgentActivity, AiContextTabInit, TermTab, TermTabEvent};
 use crate::text_input::TextInput;
 use crate::workspace_sessions::{
-    WorkspaceSessionRecord, WorkspaceSessionsStore, build_resume_command, normalize_subtopic,
-    now_ms,
+    WorkspaceSessionRecord, WorkspaceSessionsStore, build_resume_command, is_live_tab_stale,
+    normalize_subtopic, now_ms, should_persist_closed_tab,
 };
 
 mod close_confirm;
@@ -73,6 +73,10 @@ pub enum ResizeDrag {
         start_width: f32,
     },
     SkillsHeight {
+        start_y: f32,
+        start_height: f32,
+    },
+    SessionsHeight {
         start_y: f32,
         start_height: f32,
     },
@@ -195,6 +199,26 @@ impl TermWindow {
         if !tty_only {
             win.start_ai_catalog_scan(cx);
         }
+        #[cfg(not(test))]
+        if !tty_only {
+            let weak_archive = cx.weak_entity();
+            cx.spawn_in(window, async move |_, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(60))
+                        .await;
+                    let ok = weak_archive
+                        .update_in(cx, |this, window, cx| {
+                            this.archive_stale_tabs_at(now_ms(), window, cx);
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         win
     }
 
@@ -249,7 +273,9 @@ impl TermWindow {
                     window,
                     cx,
                 );
-                self.start_ai_skills_scan(cx);
+                if self.should_scan_skills(cx) {
+                    self.start_ai_skills_scan(cx);
+                }
                 return;
             } else {
                 let msg = format!("Context '{query}' not found; showing All Sessions.");
@@ -499,6 +525,14 @@ impl TermWindow {
             )
             .expect("failed to create terminal tab")
         });
+        if tab
+            .read(cx)
+            .ai_context_id
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            tab.update(cx, |t, _| t.ai_context_id = None);
+        }
 
         let sub = cx.subscribe_in(&tab, window, move |this, entity, event, window, cx| {
             this.on_tab_event(entity, event, window, cx);
@@ -511,6 +545,9 @@ impl TermWindow {
             (self.active_index + 1).min(self.tabs.len())
         };
         self.tabs.insert(insert_idx, tab);
+        if self.ai_panel.sessions_tab == SidebarSessionsTab::History {
+            self.ai_panel.sessions_tab = SidebarSessionsTab::Open;
+        }
         if is_context_tab {
             self.sync_tab_to_workspace_history(tab_id, cx);
         }
@@ -637,7 +674,6 @@ impl TermWindow {
     ) {
         if let Some(ctx) = ctx {
             self.ai_panel.selected_context_id = Some(ctx.id.clone());
-            self.ai_panel.collapsed_contexts.remove(&ctx.id);
             let cwd = ctx.path.to_string_lossy().into_owned();
             self.open_ai_context_tab_in_window(
                 ctx.id.clone(),
@@ -650,7 +686,9 @@ impl TermWindow {
                 window,
                 cx,
             );
-            self.start_ai_skills_scan(cx);
+            if self.should_scan_skills(cx) {
+                self.start_ai_skills_scan(cx);
+            }
             return;
         }
         let cwd = self.active_focused_pane(cx).map(|p| {
@@ -1174,6 +1212,14 @@ impl TermWindow {
                 self.ai_panel.skills_height = (start_height - dy).clamp(110.0, 460.0);
                 cx.notify();
             }
+            ResizeDrag::SessionsHeight {
+                start_y,
+                start_height,
+            } => {
+                let dy = f32::from(event.position.y) - start_y;
+                self.ai_panel.sessions_height = (start_height + dy).clamp(120.0, 560.0);
+                cx.notify();
+            }
             ResizeDrag::SplitRatio {
                 tab_id,
                 path,
@@ -1216,6 +1262,11 @@ impl TermWindow {
             ResizeDrag::SkillsHeight { .. } => {
                 let cfg = &mut cx.global_mut::<AppState>().ai_context_config;
                 cfg.skills_height = self.ai_panel.skills_height.clamp(110.0, 460.0);
+                cfg.save();
+            }
+            ResizeDrag::SessionsHeight { .. } => {
+                let cfg = &mut cx.global_mut::<AppState>().ai_context_config;
+                cfg.sessions_height = self.ai_panel.sessions_height.clamp(120.0, 560.0);
                 cfg.save();
             }
             ResizeDrag::SplitRatio { .. } => {}
@@ -1359,6 +1410,7 @@ impl TermWindow {
         let tab = self.tabs[idx].clone();
         tab.update(cx, |t, cx| {
             t.needs_attention = false;
+            t.touch_activity();
             t.refresh_activity(cx);
         });
         self.focus_active_terminal(window, cx);
@@ -1368,31 +1420,68 @@ impl TermWindow {
 
     pub fn toggle_pin_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter().find(|t| t.read(cx).id == tab_id).cloned() {
-            tab.update(cx, |t, _| t.pinned = !t.pinned);
+            tab.update(cx, |t, _| {
+                t.pinned = !t.pinned;
+                if t.pinned && t.workspace_session_id.is_none() {
+                    t.workspace_session_id = Some(WorkspaceSessionsStore::generate_id());
+                }
+            });
             self.sync_tab_to_workspace_history(tab_id, cx);
+            notify_all_windows_workspace_sessions(cx);
             cx.notify();
         }
     }
 
     pub fn sync_tab_to_workspace_history(&self, tab_id: u64, cx: &mut gpui::App) {
-        let Some(tab) = self.tabs.iter().find(|t| t.read(cx).id == tab_id) else {
+        let Some(tab) = self.tabs.iter().find(|t| t.read(cx).id == tab_id).cloned() else {
             return;
         };
+        let (should_persist, existing_ws_id, context_id) = {
+            let t = tab.read(cx);
+            let persist = should_persist_closed_tab(
+                t.agent_profile,
+                t.pinned,
+                t.custom_title.as_deref(),
+            );
+            let ctx_id = t.ai_context_id.clone().filter(|s| !s.trim().is_empty());
+            (persist, t.workspace_session_id.clone(), ctx_id)
+        };
+        if !should_persist {
+            if let Some(ws_id) = existing_ws_id {
+                cx.global_mut::<AppState>()
+                    .workspace_sessions
+                    .remove(&ws_id);
+                tab.update(cx, |t, _| t.workspace_session_id = None);
+                notify_all_windows_workspace_sessions(cx);
+            }
+            return;
+        }
+        let ws_id = match existing_ws_id {
+            Some(id) => id,
+            None => {
+                let id = WorkspaceSessionsStore::generate_id();
+                tab.update(cx, |t, _| t.workspace_session_id = Some(id.clone()));
+                id
+            }
+        };
+        let max_last_active = self
+            .all_panes_for_tab(&tab, cx)
+            .into_iter()
+            .map(|p| p.read(cx).last_active_at_ms)
+            .max()
+            .unwrap_or_else(|| tab.read(cx).last_active_at_ms);
         let t = tab.read(cx);
-        let Some(context_id) = t.ai_context_id.clone() else {
-            return;
-        };
-        let Some(ws_id) = t.workspace_session_id.clone() else {
-            return;
-        };
         let cwd = t.current_directory().to_string_lossy().into_owned();
-        let context_path = self
-            .ai_panel
-            .catalog
-            .contexts
-            .iter()
-            .find(|c| c.id == context_id)
-            .map(|c| c.path.to_string_lossy().into_owned())
+        let context_path = context_id
+            .as_deref()
+            .and_then(|cid| {
+                self.ai_panel
+                    .catalog
+                    .contexts
+                    .iter()
+                    .find(|c| c.id == cid)
+                    .map(|c| c.path.to_string_lossy().into_owned())
+            })
             .unwrap_or_else(|| cwd.clone());
         let existing_created = cx
             .global::<AppState>()
@@ -1401,7 +1490,7 @@ impl TermWindow {
             .map_or_else(now_ms, |r| r.created_at_ms);
         let record = WorkspaceSessionRecord {
             id: ws_id,
-            context_id,
+            context_id: context_id.unwrap_or_default(),
             context_path,
             cwd,
             title: t.title.clone(),
@@ -1412,7 +1501,7 @@ impl TermWindow {
             agent_profile: t.agent_profile,
             agent_session_id: t.agent_session_id.clone(),
             created_at_ms: existing_created,
-            last_active_at_ms: now_ms(),
+            last_active_at_ms: max_last_active,
         };
         cx.global_mut::<AppState>()
             .workspace_sessions
@@ -1423,12 +1512,128 @@ impl TermWindow {
         let ids: Vec<u64> = self
             .tabs
             .iter()
-            .filter(|t| t.read(cx).ai_context_id.is_some())
+            .filter(|t| {
+                let tr = t.read(cx);
+                tr.ai_context_id.is_some()
+                    || should_persist_closed_tab(
+                        tr.agent_profile,
+                        tr.pinned,
+                        tr.custom_title.as_deref(),
+                    )
+            })
             .map(|t| t.read(cx).id)
             .collect();
         for tab_id in ids {
             self.sync_tab_to_workspace_history(tab_id, cx);
         }
+    }
+
+    pub(crate) fn collect_all_live_workspace_session_ids(
+        &self,
+        cx: &mut gpui::App,
+    ) -> HashSet<String> {
+        let mut live_ids: HashSet<String> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.read(cx).workspace_session_id.clone())
+            .collect();
+        let windows = cx.global::<AppState>().windows.clone();
+        for weak in windows {
+            let _ = weak.read_with(cx, |win, cx| {
+                if win.id == self.id {
+                    return;
+                }
+                for tab in &win.tabs {
+                    if let Some(ws_id) = tab.read(cx).workspace_session_id.clone() {
+                        live_ids.insert(ws_id);
+                    }
+                }
+            });
+        }
+        live_ids
+    }
+
+    pub(crate) fn is_tab_busy(&self, tab_id: u64, cx: &gpui::App) -> bool {
+        let Some(tab) = self.tabs.iter().find(|t| t.read(cx).id == tab_id) else {
+            return false;
+        };
+        self.all_panes_for_tab(tab, cx).into_iter().any(|p| {
+            let t = p.read(cx);
+            matches!(
+                t.activity,
+                AgentActivity::Working | AgentActivity::Waiting | AgentActivity::Error
+            ) || (t.session_state.kind != SessionKind::Idle && !t.shell_exited)
+                || t.pending_command.is_some()
+                || t.pending_draft.is_some()
+        })
+    }
+
+    pub(crate) fn archive_stale_tabs_at(
+        &mut self,
+        now: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        if self.tty_only || self.tabs.len() <= 1 || self.close_confirm.is_some() {
+            let live_ws_ids = self.collect_all_live_workspace_session_ids(cx);
+            let pruned = cx
+                .global_mut::<AppState>()
+                .workspace_sessions
+                .prune_history(now, &live_ws_ids);
+            if pruned > 0 {
+                notify_all_windows_workspace_sessions(cx);
+                cx.notify();
+            }
+            return 0;
+        }
+        let active_tab_id = self.tabs.get(self.active_index).map(|t| t.read(cx).id);
+        let mut remaining_tabs = self.tabs.len();
+        let mut stale_ids = Vec::new();
+        for tab in self.tabs.iter().rev() {
+            let (tid, pinned, closing, last_active) = {
+                let t = tab.read(cx);
+                let max_last_active = self
+                    .all_panes_for_tab(tab, cx)
+                    .into_iter()
+                    .map(|p| p.read(cx).last_active_at_ms)
+                    .max()
+                    .unwrap_or(t.last_active_at_ms);
+                (t.id, t.pinned, t.closing, max_last_active)
+            };
+            if Some(tid) == active_tab_id || closing {
+                continue;
+            }
+            let busy = self.is_tab_busy(tid, cx);
+            if is_live_tab_stale(last_active, now, busy, pinned, remaining_tabs) {
+                stale_ids.push(tid);
+                remaining_tabs = remaining_tabs.saturating_sub(1);
+            }
+        }
+        let mut archived = 0;
+        for tid in stale_ids {
+            if let Some(idx) = self.tabs.iter().position(|t| t.read(cx).id == tid) {
+                self.finalize_close_tab_inner(idx, true, window, cx);
+                archived += 1;
+            }
+        }
+        if let Some(orig_active_id) = active_tab_id
+            && let Some(new_active_idx) = self
+                .tabs
+                .iter()
+                .position(|t| t.read(cx).id == orig_active_id)
+        {
+            self.active_index = new_active_idx;
+        }
+        let live_ws_ids = self.collect_all_live_workspace_session_ids(cx);
+        let pruned = cx
+            .global_mut::<AppState>()
+            .workspace_sessions
+            .prune_history(now, &live_ws_ids);
+        if archived > 0 || pruned > 0 {
+            notify_all_windows_workspace_sessions(cx);
+            cx.notify();
+        }
+        archived
     }
 
     pub fn set_session_subtopic(
@@ -1473,14 +1678,25 @@ impl TermWindow {
             return;
         };
 
+        let ctx_id = (!rec.context_id.trim().is_empty()).then(|| rec.context_id.clone());
+        let ctx_exists = ctx_id
+            .as_deref()
+            .is_some_and(|cid| self.ai_panel.catalog.contexts.iter().any(|c| c.id == cid));
+
         if !fork
             && let Some(live_idx) = self
                 .tabs
                 .iter()
                 .position(|t| t.read(cx).workspace_session_id.as_deref() == Some(&session_id))
         {
-            self.ai_panel.selected_context_id = Some(rec.context_id.clone());
-            self.ai_panel.collapsed_contexts.remove(&rec.context_id);
+            if ctx_exists && self.ai_panel.selected_context_id.is_some() {
+                self.ai_panel.selected_context_id = ctx_id;
+            }
+            self.ai_panel.sessions_tab = if rec.pinned {
+                SidebarSessionsTab::Pinned
+            } else {
+                SidebarSessionsTab::Open
+            };
             self.view_mode = ViewMode::Terminal;
             self.select_tab(live_idx, window, cx);
             return;
@@ -1493,13 +1709,14 @@ impl TermWindow {
         };
         let command =
             build_resume_command(rec.agent_profile, rec.agent_session_id.as_deref(), fork);
-        let fallback_color = self
-            .ai_panel
-            .catalog
-            .contexts
-            .iter()
-            .find(|c| c.id == rec.context_id)
-            .map(|c| c.color);
+        let fallback_color = ctx_id.as_deref().and_then(|cid| {
+            self.ai_panel
+                .catalog
+                .contexts
+                .iter()
+                .find(|c| c.id == cid)
+                .map(|c| c.color)
+        });
         let color = rec.parsed_color().or(fallback_color);
         let custom_title = if fork {
             Some(format!("{} (branch)", rec.display_title()))
@@ -1508,24 +1725,25 @@ impl TermWindow {
         };
         let cwd = if Path::new(&rec.cwd).is_dir() {
             rec.cwd.clone()
-        } else if Path::new(&rec.context_path).is_dir() {
+        } else if !rec.context_path.trim().is_empty() && Path::new(&rec.context_path).is_dir() {
             rec.context_path.clone()
         } else {
             home_dir().to_string_lossy().into_owned()
         };
 
-        self.ai_panel.selected_context_id = Some(rec.context_id.clone());
-        self.ai_panel.collapsed_contexts.remove(&rec.context_id);
+        if ctx_exists && self.ai_panel.selected_context_id.is_some() {
+            self.ai_panel.selected_context_id = ctx_id.clone();
+        }
         self.view_mode = ViewMode::Terminal;
         self.open_ai_context_tab_with_init(
             AiContextTabInit {
-                context_id: rec.context_id,
+                context_id: ctx_id.unwrap_or_default(),
                 title: Some(rec.title),
                 color,
                 command,
                 submit: true,
                 draft: None,
-                workspace_session_id: Some(target_id),
+                workspace_session_id: Some(target_id.clone()),
                 agent_profile: rec.agent_profile,
                 agent_session_id: if fork { None } else { rec.agent_session_id },
                 subtopic: rec.subtopic,
@@ -1536,7 +1754,27 @@ impl TermWindow {
             window,
             cx,
         );
-        self.start_ai_skills_scan(cx);
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|t| t.read(cx).workspace_session_id.as_deref() == Some(&target_id))
+            .cloned()
+        {
+            let tid = tab.update(cx, |t, _| {
+                t.touch_activity();
+                t.id
+            });
+            self.sync_tab_to_workspace_history(tid, cx);
+            notify_all_windows_workspace_sessions(cx);
+        }
+        self.ai_panel.sessions_tab = if !fork && rec.pinned {
+            SidebarSessionsTab::Pinned
+        } else {
+            SidebarSessionsTab::Open
+        };
+        if self.should_scan_skills(cx) {
+            self.start_ai_skills_scan(cx);
+        }
     }
 
     pub fn delete_workspace_session(
@@ -1672,12 +1910,24 @@ impl TermWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finalize_close_tab_inner(idx, false, window, cx);
+    }
+
+    fn finalize_close_tab_inner(
+        &mut self,
+        idx: usize,
+        preserve_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if idx >= self.tabs.len() {
             return;
         }
+        let orig_active_id = self.tabs.get(self.active_index).map(|t| t.read(cx).id);
         let pre_close_tab_id = self.tabs[idx].read(cx).id;
         if !self.deleting_tab_ids.remove(&pre_close_tab_id) {
             self.sync_tab_to_workspace_history(pre_close_tab_id, cx);
+            notify_all_windows_workspace_sessions(cx);
         }
         let tab = self.tabs.remove(idx);
         let tab_id = tab.read(cx).id;
@@ -1727,6 +1977,16 @@ impl TermWindow {
         if self.tabs.is_empty() {
             self.force_close = true;
             window.remove_window();
+            return;
+        }
+
+        if preserve_active
+            && let Some(orig_id) = orig_active_id
+            && orig_id != tab_id
+            && let Some(new_idx) = self.tabs.iter().position(|t| t.read(cx).id == orig_id)
+        {
+            self.active_index = new_idx;
+            cx.notify();
             return;
         }
 
@@ -1830,6 +2090,9 @@ impl TermWindow {
                 });
             }
         }
+        if settings.show_skills_sidebar && self.needs_skills_scan() {
+            self.start_ai_skills_scan(cx);
+        }
         cx.notify();
     }
 
@@ -1875,7 +2138,16 @@ impl TermWindow {
         };
         if tab.read(cx).ai_context_id.is_some() {
             self.sync_tab_to_workspace_history(tab_id, cx);
+            notify_all_windows_workspace_sessions(cx);
             return;
+        }
+        let has_ws_record = {
+            let t = tab.read(cx);
+            t.workspace_session_id.is_some() || t.pinned
+        };
+        if has_ws_record {
+            self.sync_tab_to_workspace_history(tab_id, cx);
+            notify_all_windows_workspace_sessions(cx);
         }
         let (should_save, eid, snap) = tab.update(cx, |t, _| {
             let should = t.custom_entry_id.is_some()
@@ -3397,14 +3669,18 @@ impl TermWindow {
 
         let tab_id_opt = cust.tab_id;
         let ws_id_opt = cust.workspace_session_id.clone();
-        let existing_subtopics = ctx_id
-            .as_deref()
-            .map(|cid| {
-                cx.global::<AppState>()
-                    .workspace_sessions
-                    .subtopics_for_context(cid)
-            })
-            .unwrap_or_default();
+        let ctx_id = ctx_id.filter(|c| !c.trim().is_empty());
+        let existing_subtopics = match ctx_id.as_deref() {
+            Some(cid) => cx
+                .global::<AppState>()
+                .workspace_sessions
+                .subtopics_for_context(cid),
+            None if pinned => cx
+                .global::<AppState>()
+                .workspace_sessions
+                .all_pinned_subtopics(),
+            None => Vec::new(),
+        };
 
         let popover_left = if self.ai_panel.sidebar_open {
             self.ai_panel.sidebar_width + 12.0
@@ -4121,6 +4397,7 @@ impl Render for TermWindow {
         let visible_indices = self.visible_tab_indices(cx);
         let _ = &visible_indices;
         let window_width: f32 = window.viewport_size().width.into();
+        let window_height: f32 = window.viewport_size().height.into();
         let show_sidebar = !self.tty_only && self.ai_panel.sidebar_open && window_width >= 440.0;
         let show_tab_bar = self.view_mode == ViewMode::Terminal;
         let bg = self.scheme.background.to_hsla();
@@ -4409,7 +4686,8 @@ impl Render for TermWindow {
                     .when(show_sidebar, |d| {
                         let accent = self.scheme.remote.to_hsla();
                         let line_col = self.scheme.foreground.to_hsla().opacity(0.12);
-                        d.child(self.render_ai_sidebar(window_width, cx)).child(
+                        d.child(self.render_ai_sidebar(window_width, window_height, cx))
+                            .child(
                             div()
                                 .id("sidebar-resize-handle")
                                 .flex_shrink_0()

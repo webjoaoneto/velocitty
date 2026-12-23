@@ -473,16 +473,19 @@ impl TermWindow {
         let pinned = tab.pinned;
         let cwd = tab.current_directory();
         let cwd_str = cwd.to_string_lossy().into_owned();
-        let ctx_id = tab.ai_context_id.clone();
+        let ctx_id = tab.ai_context_id.clone().filter(|c| !c.trim().is_empty());
         let current_subtopic = tab.subtopic.clone();
-        let hub_subtopics = ctx_id
-            .as_deref()
-            .map(|cid| {
-                cx.global::<AppState>()
-                    .workspace_sessions
-                    .subtopics_for_context(cid)
-            })
-            .unwrap_or_default();
+        let hub_subtopics = match ctx_id.as_deref() {
+            Some(cid) => cx
+                .global::<AppState>()
+                .workspace_sessions
+                .subtopics_for_context(cid),
+            None if pinned => cx
+                .global::<AppState>()
+                .workspace_sessions
+                .all_pinned_subtopics(),
+            None => Vec::new(),
+        };
         let visible_count = self.visible_tab_indices(cx).len();
         let split_v_sc = if cfg!(target_os = "macos") {
             "⌘D"
@@ -620,9 +623,7 @@ impl TermWindow {
                     this.open_customize_for_tab(tab_id, window, cx);
                 })),
             )
-            .when(
-                ctx_id.is_some() && (!hub_subtopics.is_empty() || current_subtopic.is_some()),
-                |d| {
+            .when(!hub_subtopics.is_empty() || current_subtopic.is_some(), |d| {
                     d.children(
                         hub_subtopics
                             .into_iter()
@@ -960,10 +961,18 @@ impl TermWindow {
                 .into_any_element();
         };
         let active_color = rec.parsed_color();
-        let hub_subtopics = cx
-            .global::<AppState>()
-            .workspace_sessions
-            .subtopics_for_context(&rec.context_id);
+        let ctx_id = (!rec.context_id.trim().is_empty()).then_some(rec.context_id.as_str());
+        let hub_subtopics = match ctx_id {
+            Some(cid) => cx
+                .global::<AppState>()
+                .workspace_sessions
+                .subtopics_for_context(cid),
+            None if rec.pinned => cx
+                .global::<AppState>()
+                .workspace_sessions
+                .all_pinned_subtopics(),
+            None => Vec::new(),
+        };
         let sid_resume = rec.id.clone();
         let sid_fork = rec.id.clone();
         let sid_edit = rec.id.clone();

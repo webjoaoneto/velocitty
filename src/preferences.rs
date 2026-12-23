@@ -495,6 +495,23 @@ impl PreferencesWindow {
                     ))
                     .child(div().h(px(1.0)).bg(border))
                     .child(switch_row(
+                        "show-skills-sidebar",
+                        tr("Show Skills Panel in Sidebar"),
+                        Some(tr(
+                            "Display the collapsible Skills panel at the bottom of the sidebar",
+                        )),
+                        settings.show_skills_sidebar,
+                        fg,
+                        muted,
+                        accent,
+                        cx,
+                        |val, cx| {
+                            cx.global_mut::<AppState>().settings.show_skills_sidebar = val;
+                            notify_all_windows_settings(cx);
+                        },
+                    ))
+                    .child(div().h(px(1.0)).bg(border))
+                    .child(switch_row(
                         "highlight-sessions",
                         tr("Highlight Remote and Admin Sessions"),
                         Some(tr(
