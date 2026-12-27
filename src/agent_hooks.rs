@@ -54,14 +54,20 @@ pub fn read_tab_hook_status(path: &Path) -> Option<HookStatusPayload> {
     serde_json::from_str(&raw).ok()
 }
 
+pub fn opencode_usage_file(status_path: &Path) -> PathBuf {
+    status_path.with_extension("opencode.jsonl")
+}
+
 pub fn cleanup_tab_hook_status(path: &Path) {
-    if let Err(err) = fs::remove_file(path)
-        && err.kind() != io::ErrorKind::NotFound
-    {
-        eprintln!(
-            "velocitty: failed to remove hook status {}: {err}",
-            path.display()
-        );
+    for target in [path.to_path_buf(), opencode_usage_file(path)] {
+        if let Err(err) = fs::remove_file(&target)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "velocitty: failed to remove hook status {}: {err}",
+                target.display()
+            );
+        }
     }
 }
 
@@ -72,8 +78,11 @@ pub fn map_event_to_state(event_name: &str, payload: Option<&Value>) -> Option<H
         | "userpromptsubmitted"
         | "pretooluse"
         | "posttooluse"
-        | "preinvocation" => Some(HookActivityState::Working),
-        "permissionrequest" => Some(HookActivityState::Waiting),
+        | "preinvocation"
+        | "session.execution.started"
+        | "session.step.started"
+        | "permission.replied" => Some(HookActivityState::Working),
+        "permissionrequest" | "permission.asked" => Some(HookActivityState::Waiting),
         "notification" => {
             let kind = payload
                 .and_then(|v| {
@@ -89,8 +98,15 @@ pub fn map_event_to_state(event_name: &str, payload: Option<&Value>) -> Option<H
                 Some(HookActivityState::Waiting)
             }
         }
-        "stop" | "agentstop" | "subagentstop" | "postinvocation" => Some(HookActivityState::Done),
-        "stopfailure" | "erroroccurred" | "error" => Some(HookActivityState::Error),
+        "stop"
+        | "agentstop"
+        | "subagentstop"
+        | "postinvocation"
+        | "session.execution.succeeded"
+        | "session.execution.interrupted" => Some(HookActivityState::Done),
+        "stopfailure" | "erroroccurred" | "error" | "session.execution.failed" => {
+            Some(HookActivityState::Error)
+        }
         "sessionstart" | "sessionend" => Some(HookActivityState::Idle),
         _ => None,
     }
@@ -199,7 +215,11 @@ pub fn infer_agent_hint(event_name: &str, payload: Option<&Value>) -> Option<Str
             return Some("copilot".to_string());
         }
     }
-    match event_name.trim().to_ascii_lowercase().as_str() {
+    let lower = event_name.trim().to_ascii_lowercase();
+    if lower.starts_with("session.") || lower.starts_with("permission.") {
+        return Some("opencode".to_string());
+    }
+    match lower.as_str() {
         "preinvocation" | "postinvocation" => Some("agy".to_string()),
         "userpromptsubmitted" | "agentstop" | "sessionend" => Some("copilot".to_string()),
         "userpromptsubmit" | "permissionrequest" | "stopfailure" => Some("claude".to_string()),
@@ -260,7 +280,10 @@ pub fn run_agent_hook_cli(args: &[String]) -> i32 {
             existing_title
         } else if matches!(
             lower_event.as_str(),
-            "userpromptsubmit" | "userpromptsubmitted" | "preinvocation"
+            "userpromptsubmit"
+                | "userpromptsubmitted"
+                | "preinvocation"
+                | "session.execution.started"
         ) {
             parsed
                 .as_ref()
@@ -452,6 +475,26 @@ pub fn install_copilot_hooks_in(hooks_dir: &Path, bin_path: &str) -> io::Result<
     atomic_write_json_pid(&hooks_dir.join("velocitty-status.json"), &payload)
 }
 
+const OPENCODE_PLUGIN_JS: &str = include_str!("../data/opencode-plugin/index.js");
+
+pub fn install_opencode_plugin_in(plugin_dir: &Path, bin_path: &str) -> io::Result<()> {
+    let bin_literal = serde_json::to_string(bin_path).map_err(io::Error::other)?;
+    let js = OPENCODE_PLUGIN_JS.replace("\"__VELOCITTY_BIN__\"", &bin_literal);
+    fs::create_dir_all(plugin_dir)?;
+    let manifest = json!({
+        "name": "velocitty-status",
+        "version": env!("CARGO_PKG_VERSION"),
+        "type": "module",
+        "main": "index.js"
+    });
+    atomic_write_json_pid(&plugin_dir.join("package.json"), &manifest)?;
+    let index = plugin_dir.join("index.js");
+    if fs::read_to_string(&index).ok().as_deref() != Some(js.as_str()) {
+        fs::write(&index, js)?;
+    }
+    Ok(())
+}
+
 pub fn install_all_agent_hooks_for_current_exe() {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -484,6 +527,21 @@ pub fn install_all_agent_hooks_for_current_exe() {
         eprintln!(
             "velocitty: failed to install Copilot hooks at {}: {err}",
             copilot_dir.display()
+        );
+    }
+
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    let opencode_dir = config_home
+        .join("opencode")
+        .join("plugins")
+        .join("velocitty-status");
+    if let Err(err) = install_opencode_plugin_in(&opencode_dir, &exe_str) {
+        eprintln!(
+            "velocitty: failed to install OpenCode plugin at {}: {err}",
+            opencode_dir.display()
         );
     }
 }
@@ -670,6 +728,53 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_opencode_events_and_hint() {
+        for (event, state) in [
+            ("session.execution.started", HookActivityState::Working),
+            ("permission.asked", HookActivityState::Waiting),
+            ("permission.replied", HookActivityState::Working),
+            ("session.execution.succeeded", HookActivityState::Done),
+            ("session.execution.interrupted", HookActivityState::Done),
+            ("session.execution.failed", HookActivityState::Error),
+        ] {
+            assert_eq!(map_event_to_state(event, None), Some(state), "{event}");
+            assert_eq!(infer_agent_hint(event, None).as_deref(), Some("opencode"));
+        }
+        assert_eq!(infer_agent_hint("SessionStart", None), None);
+    }
+
+    #[test]
+    fn install_opencode_plugin_embeds_bin_and_is_idempotent() {
+        let dir = make_temp_dir("opencode").join("velocitty-status");
+        install_opencode_plugin_in(&dir, "/opt/velo \"citty\"").expect("install plugin");
+        install_opencode_plugin_in(&dir, "/opt/velo \"citty\"").expect("reinstall plugin");
+        let js = fs::read_to_string(dir.join("index.js")).unwrap();
+        assert!(js.contains(r#"const BIN = "/opt/velo \"citty\"";"#));
+        assert!(!js.contains("__VELOCITTY_BIN__"));
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+        assert_eq!(manifest["main"], "index.js");
+        assert_eq!(manifest["type"], "module");
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn cleanup_removes_opencode_usage_log() {
+        let dir = make_temp_dir("cleanup");
+        let status = dir.join("tab-9.json");
+        fs::write(&status, "{}").unwrap();
+        fs::write(opencode_usage_file(&status), "{}\n").unwrap();
+        assert_eq!(
+            opencode_usage_file(&status),
+            dir.join("tab-9.opencode.jsonl")
+        );
+        cleanup_tab_hook_status(&status);
+        assert!(!status.exists());
+        assert!(!opencode_usage_file(&status).exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

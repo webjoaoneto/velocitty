@@ -822,5 +822,4 @@ impl TermWindow {
                     ),
             )
     }
-
 }

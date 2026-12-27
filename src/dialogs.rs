@@ -72,7 +72,7 @@ impl Render for ShortcutsWindow {
                         },
                     ),
                     (
-                        "Skill Launcher (agy / claude / copilot)",
+                        "Skill Launcher (agy / claude / copilot / opencode)",
                         if is_mac {
                             "⌘⇧S / F6"
                         } else {
