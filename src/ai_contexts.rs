@@ -72,6 +72,10 @@ fn default_skills_height() -> f32 {
     195.0
 }
 
+fn default_sessions_height() -> f32 {
+    260.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContextConfig {
@@ -80,6 +84,8 @@ pub struct ContextConfig {
     pub selected_agent_profile: AgentProfile,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
+    #[serde(default = "default_sessions_height")]
+    pub sessions_height: f32,
     #[serde(default = "default_skills_height")]
     pub skills_height: f32,
     #[serde(default)]
@@ -90,16 +96,7 @@ pub struct ContextConfig {
 
 impl Default for ContextConfig {
     fn default() -> Self {
-        Self {
-            roots: default_roots(&home_dir()),
-            show_non_hub_folders: false,
-            selected_agent_profile: AgentProfile::Agy,
-            sidebar_open: true,
-            sidebar_width: 280.0,
-            skills_height: default_skills_height(),
-            context_colors: BTreeMap::new(),
-            context_order: Vec::new(),
-        }
+        Self::with_roots(default_roots(&home_dir()))
     }
 }
 
@@ -135,6 +132,20 @@ pub fn default_roots(home: &Path) -> Vec<ContextRoot> {
 }
 
 impl ContextConfig {
+    fn with_roots(roots: Vec<ContextRoot>) -> Self {
+        Self {
+            roots,
+            show_non_hub_folders: false,
+            selected_agent_profile: AgentProfile::Agy,
+            sidebar_open: true,
+            sidebar_width: 280.0,
+            sessions_height: default_sessions_height(),
+            skills_height: default_skills_height(),
+            context_colors: BTreeMap::new(),
+            context_order: Vec::new(),
+        }
+    }
+
     #[cfg(not(test))]
     pub fn load() -> Self {
         Self::load_from(&config_dir().join("ai_contexts.json"), &home_dir())
@@ -144,41 +155,15 @@ impl ContextConfig {
     pub fn load() -> Self {
         // Keep test runs hermetic without reading host $HOME or user config.
         let _ = config_dir();
-        Self {
-            roots: Vec::new(),
-            show_non_hub_folders: false,
-            selected_agent_profile: AgentProfile::Agy,
-            sidebar_open: true,
-            sidebar_width: 280.0,
-            skills_height: default_skills_height(),
-            context_colors: BTreeMap::new(),
-            context_order: Vec::new(),
-        }
+        Self::with_roots(Vec::new())
     }
 
     pub fn load_from(path: &Path, home: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
-            return Self {
-                roots: default_roots(home),
-                show_non_hub_folders: false,
-                selected_agent_profile: AgentProfile::Agy,
-                sidebar_open: true,
-                sidebar_width: 280.0,
-                skills_height: default_skills_height(),
-                context_colors: BTreeMap::new(),
-                context_order: Vec::new(),
-            };
+            return Self::with_roots(default_roots(home));
         };
-        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_else(|_| Self {
-            roots: default_roots(home),
-            show_non_hub_folders: false,
-            selected_agent_profile: AgentProfile::Agy,
-            sidebar_open: true,
-            sidebar_width: 280.0,
-            skills_height: default_skills_height(),
-            context_colors: BTreeMap::new(),
-            context_order: Vec::new(),
-        });
+        let mut cfg: Self = serde_json::from_str(&raw)
+            .unwrap_or_else(|_| Self::with_roots(default_roots(home)));
         if cfg.roots.is_empty() {
             cfg.roots = default_roots(home);
         }
@@ -200,6 +185,7 @@ impl ContextConfig {
 
     pub fn clamp(&mut self) {
         self.sidebar_width = self.sidebar_width.clamp(200.0, 520.0);
+        self.sessions_height = self.sessions_height.clamp(120.0, 560.0);
         self.skills_height = self.skills_height.clamp(110.0, 460.0);
     }
 }
@@ -1252,17 +1238,24 @@ mod tests {
         assert!(!cfg.roots[1].enabled);
 
         let mut modified = cfg;
+        assert_eq!(modified.sessions_height, 260.0);
         modified.selected_agent_profile = AgentProfile::Copilot;
         modified.sidebar_width = 640.0;
+        modified.sessions_height = 50.0;
         modified.skills_height = 999.0;
         modified.clamp();
         assert_eq!(modified.sidebar_width, 520.0);
+        assert_eq!(modified.sessions_height, 120.0);
         assert_eq!(modified.skills_height, 460.0);
+        modified.sessions_height = 999.0;
+        modified.clamp();
+        assert_eq!(modified.sessions_height, 560.0);
         modified.save_to(&cfg_path).unwrap();
 
         let reloaded = ContextConfig::load_from(&cfg_path, &fake_home);
         assert_eq!(reloaded.selected_agent_profile, AgentProfile::Copilot);
         assert_eq!(reloaded.sidebar_width, 520.0);
+        assert_eq!(reloaded.sessions_height, 560.0);
         assert_eq!(reloaded.skills_height, 460.0);
 
         let _ = fs::remove_dir_all(&dir);
