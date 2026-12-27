@@ -22,6 +22,14 @@ _Avoid_: Monorepo, umbrella repo, superproject
 A nested codebase directory inside an AI Context's harness or repositories tree that opens sessions in its own working directory while belonging to the parent AI Context.
 _Avoid_: Submodule, child project, nested repo
 
+**Folder Context**:
+An AI Context that is exactly one directory added on its own, opened as is, without scanning its children or detecting a Hub.
+_Avoid_: Folder root, bookmark, shortcut
+
+**Context Group**:
+A user-named, collapsible sidebar section that organizes AI Contexts across Context Roots without moving anything on disk.
+_Avoid_: Category, workspace, tab group, folder
+
 ### Sessions & Documentation
 
 **Context Session**:

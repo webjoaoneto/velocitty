@@ -524,3 +524,78 @@ msgstr "Estilo escuro"
 #: velocitty/window.py:610
 msgid "Close Window?"
 msgstr "Fechar janela?"
+
+msgid "Manage Roots"
+msgstr "Gerir raízes"
+
+msgid "New Context Root…"
+msgstr "Nova raiz de contexto…"
+
+msgid "Add Folder…"
+msgstr "Adicionar pasta…"
+
+msgid "Add Context Root"
+msgstr "Adicionar raiz de contexto"
+
+msgid "Add Folder"
+msgstr "Adicionar pasta"
+
+msgid "Folder"
+msgstr "Pasta"
+
+msgid "Rename…"
+msgstr "Renomear…"
+
+msgid "Rename Group…"
+msgstr "Renomear grupo…"
+
+msgid "New Group…"
+msgstr "Novo grupo…"
+
+msgid "Group name"
+msgstr "Nome do grupo"
+
+msgid "Move to Group"
+msgstr "Mover para grupo"
+
+msgid "Remove from Group"
+msgstr "Remover do grupo"
+
+msgid "Delete Group"
+msgstr "Excluir grupo"
+
+msgid "Remove Folder"
+msgstr "Remover pasta"
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Save"
+msgstr "Guardar"
+
+msgid "Already added"
+msgstr "Já adicionado"
+
+msgid "Folder not found"
+msgstr "Pasta não encontrada"
+
+msgid "Hide"
+msgstr "Ocultar"
+
+msgid "Show"
+msgstr "Mostrar"
+
+msgid "Hidden contexts"
+msgstr "Contextos ocultos"
+
+msgid "Move to Top"
+msgstr "Mover para o topo"
+
+msgid "Move Up"
+msgstr "Mover para cima"
+
+msgid "Move Down"
+msgstr "Mover para baixo"
+
+msgid "Move to Bottom"
+msgstr "Mover para o fim"

@@ -566,7 +566,10 @@ mod tests {
         assert_eq!(classify_dormant_record(&open, now), SessionBucket::Open);
 
         let history = make_record("hist", "ws:a", now - OPEN_SESSION_MAX_AGE_MS);
-        assert_eq!(classify_dormant_record(&history, now), SessionBucket::History);
+        assert_eq!(
+            classify_dormant_record(&history, now),
+            SessionBucket::History
+        );
 
         let mut pinned = make_record("pin", "ws:a", now - 100 * OPEN_SESSION_MAX_AGE_MS);
         pinned.pinned = true;
@@ -584,7 +587,8 @@ mod tests {
         pinned_old.subtopic = Some("Alpha".to_string());
         store.sessions.push(pinned_old);
 
-        let mut pinned_other = make_record("pinned-other", "ws:b", now - 2 * OPEN_SESSION_MAX_AGE_MS);
+        let mut pinned_other =
+            make_record("pinned-other", "ws:b", now - 2 * OPEN_SESSION_MAX_AGE_MS);
         pinned_other.pinned = true;
         pinned_other.subtopic = Some("beta".to_string());
         store.sessions.push(pinned_other);
@@ -598,9 +602,11 @@ mod tests {
         store.sessions.push(open);
 
         // Dormant history >14d old
-        store
-            .sessions
-            .push(make_record("expired-1", "ws:a", now - HISTORY_MAX_AGE_MS - 1));
+        store.sessions.push(make_record(
+            "expired-1",
+            "ws:a",
+            now - HISTORY_MAX_AGE_MS - 1,
+        ));
 
         // 35 valid history records (2d..5d ago)
         for i in 0..35u64 {
@@ -642,12 +648,16 @@ mod tests {
         store
             .sessions
             .push(make_record("open", "ws:a", now - 1_000));
-        store
-            .sessions
-            .push(make_record("live-hist", "ws:a", now - 5 * OPEN_SESSION_MAX_AGE_MS));
-        store
-            .sessions
-            .push(make_record("dormant-hist", "ws:a", now - 5 * OPEN_SESSION_MAX_AGE_MS));
+        store.sessions.push(make_record(
+            "live-hist",
+            "ws:a",
+            now - 5 * OPEN_SESSION_MAX_AGE_MS,
+        ));
+        store.sessions.push(make_record(
+            "dormant-hist",
+            "ws:a",
+            now - 5 * OPEN_SESSION_MAX_AGE_MS,
+        ));
 
         let live_ids: HashSet<String> = ["live-hist".to_string()].into_iter().collect();
         let removed = store.clear_history(now, &live_ids);
@@ -703,7 +713,11 @@ mod tests {
     fn helpers_persist_stale_and_relative_age() {
         assert!(!should_persist_closed_tab(None, false, None));
         assert!(!should_persist_closed_tab(None, false, Some("   ")));
-        assert!(should_persist_closed_tab(Some(AgentProfile::Claude), false, None));
+        assert!(should_persist_closed_tab(
+            Some(AgentProfile::Claude),
+            false,
+            None
+        ));
         assert!(should_persist_closed_tab(None, true, None));
         assert!(should_persist_closed_tab(None, false, Some("notes")));
 

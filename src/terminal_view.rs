@@ -927,7 +927,10 @@ impl TermTab {
                 fmt_tokens(limit),
                 (ctx * 100 / limit).min(100)
             ));
-            parts.push(format!("session {}", fmt_tokens(self.footer_stats.session_tokens())));
+            parts.push(format!(
+                "session {}",
+                fmt_tokens(self.footer_stats.session_tokens())
+            ));
         }
         Some(parts)
     }
@@ -2595,7 +2598,8 @@ impl Render for TermTab {
                     }),
             )
             .when_some(
-                self.footer_parts().filter(|_| self.settings.show_agent_footer),
+                self.footer_parts()
+                    .filter(|_| self.settings.show_agent_footer),
                 |d, parts| {
                     d.child(
                         div()
@@ -2992,28 +2996,27 @@ fn encode_keystroke_for_os(
         };
     }
 
-    if mods.control && !mods.platform
-        && key.len() == 1 {
-            let b = key.as_bytes()[0];
-            let ctrl_byte = match b {
-                b'a'..=b'z' => Some(b - b'a' + 1),
-                b'A'..=b'Z' => Some(b - b'A' + 1),
-                b'@' | b' ' => Some(0),
-                b'[' => Some(27),
-                b'\\' => Some(28),
-                b']' => Some(29),
-                b'^' | b'6' => Some(30),
-                b'_' | b'-' => Some(31),
-                _ => None,
+    if mods.control && !mods.platform && key.len() == 1 {
+        let b = key.as_bytes()[0];
+        let ctrl_byte = match b {
+            b'a'..=b'z' => Some(b - b'a' + 1),
+            b'A'..=b'Z' => Some(b - b'A' + 1),
+            b'@' | b' ' => Some(0),
+            b'[' => Some(27),
+            b'\\' => Some(28),
+            b']' => Some(29),
+            b'^' | b'6' => Some(30),
+            b'_' | b'-' => Some(31),
+            _ => None,
+        };
+        if let Some(byte) = ctrl_byte {
+            return if mods.alt {
+                Some(vec![0x1b, byte])
+            } else {
+                Some(vec![byte])
             };
-            if let Some(byte) = ctrl_byte {
-                return if mods.alt {
-                    Some(vec![0x1b, byte])
-                } else {
-                    Some(vec![byte])
-                };
-            }
         }
+    }
 
     let csi_dir = |letter: u8| -> Vec<u8> {
         if mod_param > 1 {
@@ -3491,9 +3494,7 @@ mod tests {
     async fn touch_activity_updates_and_never_goes_backwards(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let palettes = crate::palette::load_all_palettes();
-        let scheme = crate::palette::resolve_palette(&palettes, "")
-            .dark
-            .clone();
+        let scheme = crate::palette::resolve_palette(&palettes, "").dark.clone();
         let settings = Settings {
             shell: "/bin/sh".to_string(),
             ..Settings::default()

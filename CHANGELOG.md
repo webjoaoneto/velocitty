@@ -7,10 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.3.0] - 2026-12-23
+## [2.3.0] - 2026-12-27
 
 ### Added
 
+- **Folders & Groups for Context Roots**: add a single directory as a Folder Context and organize contexts into collapsible, drag-and-drop sidebar groups.
 - **OpenCode support**: `opencode` joins the sidebar/skill launcher agents; a `velocitty-status` plugin (auto-installed in `~/.config/opencode/plugins/`) feeds tab activity, prompt titles, session resume (`--session`) and footer token stats. Velocitty launches it with `--standalone` so the plugin sees the tab.
 - **Separated Sessions Sidebar (`Open` | `Pinned` | `History`)**: Moved sessions into a dedicated top panel with segmented tabs and a resizable horizontal divider (`sessions_height`, clamped to viewport height so Contexts stay usable on smaller windows).
 - **24h Auto-Archive & Bounded History**: Tracks real `last_active_at_ms` across split panes (updated on user input, tab focus, meaningful state transitions, and agent detection). Idle unpinned non-busy sessions older than 24h are archived automatically every 60s (preserving active, `Working`/`Waiting`/`Error`, pinned, and last remaining tabs). History is capped at **30 sessions / 14 days** with a **Clear History** button; pinned sessions never expire.

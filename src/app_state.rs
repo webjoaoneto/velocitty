@@ -238,6 +238,21 @@ pub fn notify_all_windows_ai_contexts(cx: &mut App) {
     });
 }
 
+pub fn notify_all_windows_ai_preferences(cx: &mut App) {
+    cx.defer(|cx| {
+        let weak_windows = {
+            let state = cx.global_mut::<AppState>();
+            state.prune_windows();
+            state.windows.clone()
+        };
+        for weak in weak_windows {
+            let _ = weak.update(cx, |win, cx| {
+                win.refresh_context_preferences(cx);
+            });
+        }
+    });
+}
+
 pub fn notify_all_windows_workspace_sessions(cx: &mut App) {
     cx.defer(|cx| {
         let weak_windows = {

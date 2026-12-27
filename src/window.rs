@@ -11,10 +11,10 @@ use gpui::{
 };
 
 use crate::ai_contexts::{
-    ContextOrderOp, DiscoveredContext, DiscoveredSkill, TriggerMode, build_agent_bare_command,
-    discover_catalog, resolve_cli_context,
+    ContextOrderOp, DiscoveredContext, DiscoveredSkill, TriggerMode, apply_context_preferences,
+    build_agent_bare_command, discover_catalog, resolve_cli_context,
 };
-use crate::ai_contexts_view::{AiContextsPanelState, SidebarSessionsTab};
+use crate::ai_contexts_view::{AiContextsPanelState, NamePromptKind, SidebarSessionsTab};
 use crate::app_state::{
     AppState, CloseTab, CopyAction, CustomizeTab, DetachTabToWindow, FindAction,
     FocusContextSearch, FocusNextPane, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp,
@@ -58,6 +58,7 @@ pub enum ContextMenuTarget {
     Session { tab_id: u64 },
     SavedSession { session_id: String },
     Skill { skill: DiscoveredSkill },
+    Group { group_id: String },
 }
 
 #[derive(Clone, Debug)]
@@ -245,7 +246,8 @@ impl TermWindow {
             && command.is_none()
             && cwd.is_none()
         {
-            let catalog = discover_catalog(&roots, show_non_hub);
+            let mut catalog = discover_catalog(&roots, show_non_hub);
+            apply_context_preferences(&mut catalog, &cx.global::<AppState>().ai_context_config);
             if let Some(found) = resolve_cli_context(&catalog, &query).cloned() {
                 self.ai_panel.catalog = catalog;
                 self.ai_panel.selected_context_id = Some(found.id.clone());
@@ -1438,11 +1440,8 @@ impl TermWindow {
         };
         let (should_persist, existing_ws_id, context_id) = {
             let t = tab.read(cx);
-            let persist = should_persist_closed_tab(
-                t.agent_profile,
-                t.pinned,
-                t.custom_title.as_deref(),
-            );
+            let persist =
+                should_persist_closed_tab(t.agent_profile, t.pinned, t.custom_title.as_deref());
             let ctx_id = t.ai_context_id.clone().filter(|s| !s.trim().is_empty());
             (persist, t.workspace_session_id.clone(), ctx_id)
         };
@@ -4327,7 +4326,6 @@ impl TermWindow {
             }
         }
     }
-
 }
 
 struct DragTabPreview {
@@ -4689,26 +4687,26 @@ impl Render for TermWindow {
                         let line_col = self.scheme.foreground.to_hsla().opacity(0.12);
                         d.child(self.render_ai_sidebar(window_width, window_height, cx))
                             .child(
-                            div()
-                                .id("sidebar-resize-handle")
-                                .flex_shrink_0()
-                                .w(px(5.0))
-                                .h_full()
-                                .cursor(CursorStyle::ResizeLeftRight)
-                                .bg(line_col)
-                                .hover(|s| s.bg(accent.opacity(0.65)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.resize_drag = Some(ResizeDrag::SidebarWidth {
-                                            start_x: f32::from(ev.position.x),
-                                            start_width: this.ai_panel.sidebar_width,
-                                        });
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
+                                div()
+                                    .id("sidebar-resize-handle")
+                                    .flex_shrink_0()
+                                    .w(px(5.0))
+                                    .h_full()
+                                    .cursor(CursorStyle::ResizeLeftRight)
+                                    .bg(line_col)
+                                    .hover(|s| s.bg(accent.opacity(0.65)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.resize_drag = Some(ResizeDrag::SidebarWidth {
+                                                start_x: f32::from(ev.position.x),
+                                                start_width: this.ai_panel.sidebar_width,
+                                            });
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
                     })
                     .child(
                         div()
