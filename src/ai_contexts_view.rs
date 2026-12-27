@@ -24,7 +24,10 @@ use crate::shell::format_with_tilde;
 use crate::terminal_view::{AgentActivity, AiContextTabInit};
 use crate::text_input::TextInput;
 use crate::window::{ContextMenuTarget, ResizeDrag, TermWindow};
-use crate::workspace_sessions::{WorkspaceSessionRecord, normalize_subtopic};
+use crate::workspace_sessions::{
+    SessionBucket, WorkspaceSessionRecord, classify_dormant_record, format_relative_age,
+    normalize_subtopic, now_ms,
+};
 
 pub struct NewContextModalState {
     pub root_index: usize,
@@ -51,6 +54,14 @@ pub struct DocDrawerState {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarSessionsTab {
+    #[default]
+    Open,
+    Pinned,
+    History,
+}
+
 #[derive(Clone)]
 struct SidebarSessionItem {
     tab_idx: usize,
@@ -64,6 +75,7 @@ struct SidebarSessionItem {
     context_pct: Option<u8>,
     activity: AgentActivity,
     pane_count: usize,
+    last_active_at_ms: u64,
     context_id: Option<String>,
     context_name: Option<String>,
 }
@@ -71,10 +83,13 @@ struct SidebarSessionItem {
 pub struct AiContextsPanelState {
     pub sidebar_open: bool,
     pub sidebar_width: f32,
+    pub sessions_height: f32,
+    pub sessions_tab: SidebarSessionsTab,
     pub skills_height: f32,
     pub selected_context_id: Option<String>,
     pub catalog: ContextCatalog,
     pub skills: Vec<DiscoveredSkill>,
+    pub skills_context_id: Option<String>,
     pub available_agents: AvailableAgents,
     pub selected_agent: AgentProfile,
     pub show_non_hub_folders: bool,
@@ -82,7 +97,6 @@ pub struct AiContextsPanelState {
     pub skills_generation: u64,
     pub is_scanning: bool,
     pub skills_section_open: bool,
-    pub collapsed_contexts: HashSet<String>,
     pub collapsed_subtopics: HashSet<String>,
     pub collapsed_skill_groups: HashSet<SkillScope>,
     pub notice: Option<String>,
@@ -104,6 +118,7 @@ impl AiContextsPanelState {
         let (
             sidebar_open,
             sidebar_width,
+            sessions_height,
             skills_height,
             show_non_hub_folders,
             selected_agent,
@@ -115,6 +130,7 @@ impl AiContextsPanelState {
             (
                 cfg.sidebar_open,
                 cfg.sidebar_width.clamp(200.0, 520.0),
+                cfg.sessions_height.clamp(120.0, 560.0),
                 cfg.skills_height.clamp(110.0, 460.0),
                 cfg.show_non_hub_folders,
                 state.effective_agent_profile(),
@@ -125,7 +141,7 @@ impl AiContextsPanelState {
 
         let weak = cx.weak_entity();
         let context_search = cx.new(|cx| {
-            let mut input = TextInput::new("Search contexts & skills...", cx);
+            let mut input = TextInput::new("Search sessions & contexts...", cx);
             apply_input_scheme(&mut input, scheme);
             input
                 .on_change({
@@ -186,10 +202,13 @@ impl AiContextsPanelState {
         Self {
             sidebar_open,
             sidebar_width,
+            sessions_height,
+            sessions_tab: SidebarSessionsTab::Open,
             skills_height,
             selected_context_id: None,
             catalog: ContextCatalog::default(),
             skills: Vec::new(),
+            skills_context_id: None,
             available_agents,
             selected_agent,
             show_non_hub_folders,
@@ -197,7 +216,6 @@ impl AiContextsPanelState {
             skills_generation: 0,
             is_scanning: false,
             skills_section_open: true,
-            collapsed_contexts: HashSet::new(),
             collapsed_subtopics: HashSet::new(),
             collapsed_skill_groups: HashSet::new(),
             notice,
@@ -307,15 +325,28 @@ impl TermWindow {
                     }
                 }
 
-                this.start_ai_skills_scan(cx);
+                if this.should_scan_skills(cx) {
+                    this.start_ai_skills_scan(cx);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
+    pub(crate) fn should_scan_skills(&self, cx: &gpui::App) -> bool {
+        cx.global::<AppState>().settings.show_skills_sidebar
+            || self.ai_panel.skill_launcher.is_some()
+    }
+
+    pub(crate) fn needs_skills_scan(&self) -> bool {
+        self.ai_panel.skills.is_empty()
+            || self.ai_panel.skills_context_id != self.ai_panel.selected_context_id
+    }
+
     pub fn start_ai_skills_scan(&mut self, cx: &mut Context<Self>) {
         let (roots, _) = cx.global::<AppState>().effective_ai_roots();
+        self.ai_panel.skills_context_id = self.ai_panel.selected_context_id.clone();
         let active_ctx = self.ai_panel.active_context().cloned();
         let global_roots = default_global_skill_roots(&home_dir());
         self.ai_panel.skills_generation = self.ai_panel.skills_generation.wrapping_add(1);
@@ -435,6 +466,9 @@ impl TermWindow {
             query: String::new(),
             selected_index: 0,
         });
+        if self.needs_skills_scan() {
+            self.start_ai_skills_scan(cx);
+        }
         search_focus.focus(window, cx);
         cx.notify();
     }
@@ -522,17 +556,19 @@ impl TermWindow {
             self.focus_active_terminal(window, cx);
             self.update_window_title(window, cx);
         }
-        self.start_ai_skills_scan(cx);
+        if self.should_scan_skills(cx) {
+            self.start_ai_skills_scan(cx);
+        }
         cx.notify();
     }
 
+    #[cfg(test)]
     pub fn open_or_focus_ai_context(
         &mut self,
         context_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ai_panel.collapsed_contexts.remove(&context_id);
         let has_session = self
             .tabs
             .iter()
@@ -589,7 +625,6 @@ impl TermWindow {
         );
         let changed_ctx = self.ai_panel.selected_context_id.as_deref() != Some(context.id.as_str());
         self.ai_panel.selected_context_id = Some(context.id.clone());
-        self.ai_panel.collapsed_contexts.remove(&context.id);
 
         let active_cwd = self
             .visible_current_tab(cx)
@@ -616,7 +651,7 @@ impl TermWindow {
             self.sync_all_context_tabs_to_workspace_history(cx);
             self.focus_active_terminal(window, cx);
             self.update_window_title(window, cx);
-            if changed_ctx {
+            if changed_ctx && self.should_scan_skills(cx) {
                 self.start_ai_skills_scan(cx);
             }
             cx.notify();
@@ -643,7 +678,7 @@ impl TermWindow {
             window,
             cx,
         );
-        if changed_ctx {
+        if changed_ctx && self.should_scan_skills(cx) {
             self.start_ai_skills_scan(cx);
         }
     }
@@ -791,7 +826,6 @@ impl TermWindow {
         cx: &mut Context<Self>,
     ) {
         self.ai_panel.selected_context_id = Some(context.id.clone());
-        self.ai_panel.collapsed_contexts.remove(&context.id);
         let clean_subtopic = normalize_subtopic(subtopic.as_deref());
         if let Some(topic) = clean_subtopic.as_deref() {
             self.ai_panel
@@ -829,7 +863,9 @@ impl TermWindow {
             window,
             cx,
         );
-        self.start_ai_skills_scan(cx);
+        if self.should_scan_skills(cx) {
+            self.start_ai_skills_scan(cx);
+        }
     }
 
     pub fn open_or_scaffold_context_doc(
@@ -1112,7 +1148,12 @@ impl TermWindow {
         false
     }
 
-    pub fn render_ai_sidebar(&self, window_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_ai_sidebar(
+        &self,
+        window_width: f32,
+        window_height: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let effective_w = if window_width < 440.0 {
             200.0
         } else {
@@ -1120,7 +1161,32 @@ impl TermWindow {
                 .sidebar_width
                 .clamp(200.0, (window_width - 260.0).max(200.0))
         };
-        let skills_h = self.ai_panel.skills_height.clamp(110.0, 460.0);
+        let active_tab_id = self.visible_current_tab(cx).map(|t| t.read(cx).id);
+        let (show_footer, show_skills) = {
+            let s = &cx.global::<AppState>().settings;
+            (s.show_agent_footer, s.show_skills_sidebar)
+        };
+        let skills_open = self.ai_panel.skills_section_open;
+        let mut sessions_h = self.ai_panel.sessions_height.clamp(120.0, 560.0);
+        let mut skills_h = if show_skills && skills_open {
+            self.ai_panel.skills_height.clamp(110.0, 460.0)
+        } else {
+            0.0
+        };
+        // Reserve space for headerbar, sidebar top controls, resize handles,
+        // optional collapsed skills header, and >=120px for the Contexts list.
+        let fixed_chrome_h =
+            42.0 + 125.0 + 10.0 + if show_skills && !skills_open { 28.0 } else { 0.0 };
+        let min_contexts_h = 120.0;
+        let max_combined_h = (window_height - fixed_chrome_h - min_contexts_h).max(120.0);
+        if show_skills && skills_open {
+            let max_skills_h = (max_combined_h - 120.0).max(110.0);
+            skills_h = skills_h.min(max_skills_h);
+            let max_sessions_h = (max_combined_h - skills_h).max(120.0);
+            sessions_h = sessions_h.min(max_sessions_h);
+        } else {
+            sessions_h = sessions_h.min(max_combined_h);
+        }
         let bg = self.scheme.overview_bg.to_hsla();
         let card_bg = self.scheme.background.to_hsla();
         let fg = self.scheme.foreground.to_hsla();
@@ -1135,18 +1201,21 @@ impl TermWindow {
 
         let search_query = &self.ai_panel.search_query;
         let q_lower = search_query.trim().to_ascii_lowercase();
-        let base_filtered_contexts = filter_contexts(&self.ai_panel.catalog.contexts, search_query);
-        let base_ids: HashSet<String> = base_filtered_contexts
-            .iter()
-            .map(|c| c.id.clone())
-            .collect();
-        let filtered_skills = filter_skills(&self.ai_panel.skills, search_query);
-        let total_tabs = self.tabs.len();
+        let filtered_contexts = filter_contexts(&self.ai_panel.catalog.contexts, search_query);
         let selected_id = self.ai_panel.selected_context_id.as_deref();
         let selected_agent = self.ai_panel.selected_agent;
-        let skills_open = self.ai_panel.skills_section_open;
-        let active_tab_id = self.visible_current_tab(cx).map(|t| t.read(cx).id);
-        let show_footer = cx.global::<AppState>().settings.show_agent_footer;
+        let active_sessions_tab = self.ai_panel.sessions_tab;
+        let now = now_ms();
+
+        let active_filter_ctx: Option<DiscoveredContext> = selected_id.and_then(|cid| {
+            self.ai_panel
+                .catalog
+                .contexts
+                .iter()
+                .find(|c| c.id == cid)
+                .cloned()
+        });
+        let show_ctx_badge = active_filter_ctx.is_none();
 
         let all_sessions: Vec<SidebarSessionItem> = self
             .tabs
@@ -1154,7 +1223,8 @@ impl TermWindow {
             .enumerate()
             .map(|(tab_idx, entity)| {
                 let tab = entity.read(cx);
-                let ctx_meta = tab.ai_context_id.as_deref().and_then(|cid| {
+                let ctx_id_clean = tab.ai_context_id.clone().filter(|s| !s.trim().is_empty());
+                let ctx_meta = ctx_id_clean.as_deref().and_then(|cid| {
                     self.ai_panel
                         .catalog
                         .contexts
@@ -1178,7 +1248,8 @@ impl TermWindow {
                     context_pct: tab.context_pct().filter(|_| show_footer),
                     activity: self.tab_aggregated_activity(entity, cx),
                     pane_count: self.pane_count_for_tab(tab.id),
-                    context_id: tab.ai_context_id.clone(),
+                    last_active_at_ms: tab.last_active_at_ms,
+                    context_id: ctx_id_clean,
                     context_name: ctx_meta.map(|(n, _)| n),
                 }
             })
@@ -1214,61 +1285,134 @@ impl TermWindow {
             .filter(|s| s.activity == AgentActivity::Error)
             .count();
 
-        let pinned_sessions: Vec<SidebarSessionItem> =
-            all_sessions.iter().filter(|s| s.pinned).cloned().collect();
-
-        let filtered_contexts: Vec<&DiscoveredContext> = if q_lower.is_empty() {
-            base_filtered_contexts
+        let pinned_activity_dot: Option<gpui::Hsla> = if all_sessions
+            .iter()
+            .any(|s| s.pinned && s.activity == AgentActivity::Working)
+        {
+            Some(working_col)
+        } else if all_sessions
+            .iter()
+            .any(|s| s.pinned && s.activity == AgentActivity::Waiting)
+        {
+            Some(waiting_col)
         } else {
-            self.ai_panel
-                .catalog
-                .contexts
-                .iter()
-                .filter(|ctx| {
-                    base_ids.contains(&ctx.id)
-                        || all_sessions.iter().any(|s| {
-                            s.context_id.as_deref() == Some(ctx.id.as_str())
-                                && matches_live_session(s, &q_lower)
-                        })
-                        || dormant_sessions
-                            .iter()
-                            .any(|r| r.context_id == ctx.id && matches_dormant_session(r, &q_lower))
-                })
-                .collect()
+            None
         };
 
-        let mut general_sessions: Vec<SidebarSessionItem> = all_sessions
+        let ctx_name_by_id: std::collections::HashMap<&str, &str> = self
+            .ai_panel
+            .catalog
+            .contexts
             .iter()
-            .filter(|s| {
-                s.context_id.is_none() && (q_lower.is_empty() || matches_live_session(s, &q_lower))
-            })
+            .map(|c| (c.id.as_str(), c.name.as_str()))
+            .collect();
+
+        let matches_ctx = |cid: Option<&str>| -> bool {
+            match active_filter_ctx.as_ref() {
+                Some(ctx) => cid == Some(ctx.id.as_str()),
+                None => true,
+            }
+        };
+        let matches_q_live = |s: &SidebarSessionItem| -> bool {
+            q_lower.is_empty()
+                || matches_session_query(&s.title, s.subtopic.as_deref(), s.agent_profile, &q_lower)
+                || s.context_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(&q_lower))
+        };
+        let matches_q_dormant = |r: &WorkspaceSessionRecord| -> bool {
+            if q_lower.is_empty() {
+                return true;
+            }
+            let cname = (!r.context_id.trim().is_empty())
+                .then(|| ctx_name_by_id.get(r.context_id.as_str()).copied())
+                .flatten();
+            matches_session_query(
+                r.display_title(),
+                r.subtopic.as_deref(),
+                r.agent_profile,
+                &q_lower,
+            ) || cname.is_some_and(|n| n.to_ascii_lowercase().contains(&q_lower))
+        };
+
+        let mut open_live: Vec<SidebarSessionItem> = all_sessions
+            .iter()
+            .filter(|s| !s.pinned && matches_ctx(s.context_id.as_deref()) && matches_q_live(s))
             .cloned()
             .collect();
-        general_sessions.sort_by_key(|s| (!s.pinned, s.tab_idx));
-        let filtered_skill_count = filtered_skills.len();
-        let active_ctx_name = self.ai_panel.active_context().map(|c| c.name.clone());
-        let skill_groups: Vec<(SkillScope, String, Vec<DiscoveredSkill>)> = [
+        open_live.sort_by_key(|s| {
             (
-                SkillScope::Hub,
-                active_ctx_name
-                    .as_deref()
-                    .map(|n| format!("Projeto · {n}"))
-                    .unwrap_or_else(|| "Projeto / Hub".to_string()),
-            ),
-            (SkillScope::SharedHub, "Shared-Hub".to_string()),
-            (SkillScope::Global, "Globais".to_string()),
-        ]
-        .into_iter()
-        .filter_map(|(scope, label)| {
-            let items: Vec<DiscoveredSkill> = filtered_skills
-                .iter()
-                .filter(|s| s.scope == scope)
-                .take(40)
-                .map(|s| (*s).clone())
-                .collect();
-            (!items.is_empty()).then_some((scope, label, items))
-        })
-        .collect();
+                activity_sort_rank(s.activity),
+                std::cmp::Reverse(s.last_active_at_ms),
+            )
+        });
+
+        let mut pinned_live: Vec<SidebarSessionItem> = all_sessions
+            .iter()
+            .filter(|s| s.pinned && matches_ctx(s.context_id.as_deref()) && matches_q_live(s))
+            .cloned()
+            .collect();
+        pinned_live.sort_by_key(|s| {
+            (
+                activity_sort_rank(s.activity),
+                std::cmp::Reverse(s.last_active_at_ms),
+            )
+        });
+
+        let mut open_dormant: Vec<WorkspaceSessionRecord> = Vec::new();
+        let mut pinned_dormant: Vec<WorkspaceSessionRecord> = Vec::new();
+        let mut history_dormant: Vec<WorkspaceSessionRecord> = Vec::new();
+        for rec in &dormant_sessions {
+            let cid = (!rec.context_id.trim().is_empty()).then_some(rec.context_id.as_str());
+            if !matches_ctx(cid) || !matches_q_dormant(rec) {
+                continue;
+            }
+            match classify_dormant_record(rec, now) {
+                SessionBucket::Open => open_dormant.push(rec.clone()),
+                SessionBucket::Pinned => pinned_dormant.push(rec.clone()),
+                SessionBucket::History => history_dormant.push(rec.clone()),
+            }
+        }
+        open_dormant.sort_by_key(|r| std::cmp::Reverse(r.last_active_at_ms));
+        pinned_dormant.sort_by_key(|r| std::cmp::Reverse(r.last_active_at_ms));
+        history_dormant.sort_by_key(|r| std::cmp::Reverse(r.last_active_at_ms));
+
+        let open_count = open_live.len() + open_dormant.len();
+        let pinned_count = pinned_live.len() + pinned_dormant.len();
+        let history_count = history_dormant.len();
+
+        let (filtered_skill_count, skill_groups): (
+            usize,
+            Vec<(SkillScope, String, Vec<DiscoveredSkill>)>,
+        ) = if show_skills {
+            let filtered_skills = filter_skills(&self.ai_panel.skills, search_query);
+            let active_ctx_name = self.ai_panel.active_context().map(|c| c.name.clone());
+            let groups = [
+                (
+                    SkillScope::Hub,
+                    active_ctx_name
+                        .as_deref()
+                        .map(|n| format!("Projeto · {n}"))
+                        .unwrap_or_else(|| "Projeto / Hub".to_string()),
+                ),
+                (SkillScope::SharedHub, "Shared-Hub".to_string()),
+                (SkillScope::Global, "Globais".to_string()),
+            ]
+            .into_iter()
+            .filter_map(|(scope, label)| {
+                let items: Vec<DiscoveredSkill> = filtered_skills
+                    .iter()
+                    .filter(|s| s.scope == scope)
+                    .take(40)
+                    .map(|s| (*s).clone())
+                    .collect();
+                (!items.is_empty()).then_some((scope, label, items))
+            })
+            .collect();
+            (filtered_skills.len(), groups)
+        } else {
+            (0, Vec::new())
+        };
 
         div()
             .id("ai-contexts-sidebar")
@@ -1497,780 +1641,1039 @@ impl TermWindow {
                         )
                     }),
             )
-            // Conditional Pinned Sessions Strip across all contexts
-            .when(!pinned_sessions.is_empty(), |d| {
-                d.child(
-                    div()
-                        .border_b_1()
-                        .border_color(border)
-                        .flex()
-                        .flex_col()
-                        .child(
+            // Top Sessions Area (Segmented Open / Pinned / History)
+            .child(
+                div()
+                    .id("sidebar-sessions-area")
+                    .h(px(sessions_h))
+                    .flex_shrink_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(border)
+                            .bg(fg.opacity(0.02))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child({
+                                let active = active_sessions_tab == SidebarSessionsTab::Open;
+                                div()
+                                    .id("sidebar-tab-open")
+                                    .debug_selector(|| "sidebar-tab-open".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .py_0p5()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        accent_hsla.opacity(0.24)
+                                    } else {
+                                        fg.opacity(0.04)
+                                    })
+                                    .hover(|s| s.bg(fg.opacity(0.12)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1()
+                                    .text_size(px(10.0))
+                                    .font_weight(if active {
+                                        gpui::FontWeight::BOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active { fg } else { muted })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(format!("Open ({open_count})")),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_panel.sessions_tab = SidebarSessionsTab::Open;
+                                        cx.notify();
+                                    }))
+                            })
+                            .child({
+                                let active = active_sessions_tab == SidebarSessionsTab::Pinned;
+                                div()
+                                    .id("sidebar-tab-pinned")
+                                    .debug_selector(|| "sidebar-tab-pinned".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .py_0p5()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        accent_hsla.opacity(0.24)
+                                    } else {
+                                        fg.opacity(0.04)
+                                    })
+                                    .hover(|s| s.bg(fg.opacity(0.12)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1()
+                                    .text_size(px(10.0))
+                                    .font_weight(if active {
+                                        gpui::FontWeight::BOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active { fg } else { muted })
+                                    .when_some(pinned_activity_dot, |d, dot| {
+                                        d.child(
+                                            div()
+                                                .debug_selector(|| {
+                                                    "sidebar-tab-pinned-activity-dot".into()
+                                                })
+                                                .w(px(5.0))
+                                                .h(px(5.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(dot),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(format!("Pinned ({pinned_count})")),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_panel.sessions_tab = SidebarSessionsTab::Pinned;
+                                        cx.notify();
+                                    }))
+                            })
+                            .child({
+                                let active = active_sessions_tab == SidebarSessionsTab::History;
+                                div()
+                                    .id("sidebar-tab-history")
+                                    .debug_selector(|| "sidebar-tab-history".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .py_0p5()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        accent_hsla.opacity(0.24)
+                                    } else {
+                                        fg.opacity(0.04)
+                                    })
+                                    .hover(|s| s.bg(fg.opacity(0.12)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1()
+                                    .text_size(px(10.0))
+                                    .font_weight(if active {
+                                        gpui::FontWeight::BOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active { fg } else { muted })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(format!("History ({history_count})")),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_panel.sessions_tab = SidebarSessionsTab::History;
+                                        cx.notify();
+                                    }))
+                            }),
+                    )
+                    .when_some(active_filter_ctx.clone(), |d, fctx| {
+                        let swatch = self.scheme.custom_color(fctx.color).0.to_hsla();
+                        d.child(
                             div()
-                                .px_2()
-                                .py_1()
-                                .bg(fg.opacity(0.03))
+                                .px_1p5()
+                                .pt_1()
                                 .flex()
                                 .items_center()
-                                .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(fg)
-                                        .child(format!("★ PINNED ({})", pinned_sessions.len())),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("sidebar-pinned-scroll")
-                                .max_h(px(108.0))
-                                .overflow_y_scroll()
-                                .px_1p5()
-                                .pb_1()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .children(pinned_sessions.into_iter().map(|item| {
-                                    let tab_idx = item.tab_idx;
-                                    let tab_id = item.tab_id;
-                                    let ctx_id = item.context_id.clone();
-                                    let is_active = active_tab_id == Some(tab_id);
-                                    let swatch = self.scheme.custom_color(item.color).0.to_hsla();
-                                    let dot_col = match item.activity {
-                                        AgentActivity::Working => working_col,
-                                        AgentActivity::Waiting => waiting_col,
-                                        AgentActivity::Done => done_col,
-                                        AgentActivity::Error => error_col,
-                                        AgentActivity::Idle => fg.opacity(0.28),
-                                    };
-                                    div()
-                                        .id(SharedString::from(format!("pinned-session-{tab_id}")))
-                                        .debug_selector(move || format!("pinned-session-{tab_id}"))
-                                        .px_2()
+                                        .px_1p5()
                                         .py_0p5()
                                         .rounded_sm()
-                                        .cursor_pointer()
-                                        .bg(if is_active {
-                                            accent_hsla.opacity(0.22)
-                                        } else {
-                                            match item.activity {
-                                                AgentActivity::Working => working_col.opacity(0.12),
-                                                AgentActivity::Waiting => waiting_col.opacity(0.13),
-                                                AgentActivity::Done => done_col.opacity(0.12),
-                                                AgentActivity::Error => error_col.opacity(0.14),
-                                                AgentActivity::Idle => gpui::transparent_black(),
-                                            }
-                                        })
-                                        .hover(|s| s.bg(fg.opacity(0.09)))
+                                        .bg(swatch.opacity(0.18))
+                                        .border_1()
+                                        .border_color(swatch.opacity(0.45))
                                         .flex()
                                         .items_center()
-                                        .gap_1p5()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Some(cid) = ctx_id.clone() {
-                                                this.ai_panel.selected_context_id = Some(cid);
-                                            }
-                                            this.view_mode = crate::window::ViewMode::Terminal;
-                                            this.select_tab(tab_idx, window, cx);
-                                        }))
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(
-                                                move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_context_menu(
-                                                        ContextMenuTarget::Session { tab_id },
-                                                        ev.position,
-                                                        cx,
-                                                    );
-                                                },
-                                            ),
-                                        )
-                                        .child(
-                                            div().w(px(3.0)).h(px(12.0)).rounded_full().bg(swatch),
-                                        )
+                                        .gap_1()
+                                        .max_w_full()
                                         .child(
                                             div()
                                                 .w(px(6.0))
                                                 .h(px(6.0))
                                                 .rounded_full()
                                                 .flex_shrink_0()
-                                                .bg(dot_col),
+                                                .bg(swatch),
                                         )
                                         .child(
                                             div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(px(10.5))
-                                                .font_weight(if is_active {
-                                                    gpui::FontWeight::SEMIBOLD
-                                                } else {
-                                                    gpui::FontWeight::MEDIUM
-                                                })
+                                                .text_size(px(9.5))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(fg)
                                                 .truncate()
-                                                .child(item.title),
-                                        )
-                                        .when_some(item.context_name, |d, cname| {
-                                            d.child(
-                                                div()
-                                                    .px_1()
-                                                    .rounded_sm()
-                                                    .bg(fg.opacity(0.08))
-                                                    .text_size(px(9.0))
-                                                    .text_color(muted)
-                                                    .max_w(px(68.0))
-                                                    .truncate()
-                                                    .child(cname),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "pinned-unpin-{tab_id}"
-                                                )))
-                                                .px_1()
-                                                .rounded_sm()
-                                                .hover(|s| s.bg(fg.opacity(0.18)))
-                                                .text_size(px(10.0))
-                                                .text_color(waiting_col)
-                                                .child("★")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_pin_tab(tab_id, cx);
-                                                })),
-                                        )
-                                })),
-                        ),
-                )
-            })
-            // Hierarchical Contexts -> Nested Sessions Tree
-            .child(
-                div()
-                    .id("sidebar-contexts-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_1p5()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .id("ctx-all-sessions")
-                            .debug_selector(|| "ctx-all-sessions".into())
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .bg(if selected_id.is_none() {
-                                accent_hsla.opacity(0.22)
-                            } else {
-                                card_bg.opacity(0.45)
-                            })
-                            .hover(|s| s.bg(fg.opacity(0.10)))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.select_ai_context(None, window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child("All Sessions"),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .rounded_full()
-                                    .bg(fg.opacity(0.12))
-                                    .text_size(px(10.0))
-                                    .text_color(fg)
-                                    .child(format!("{total_tabs}")),
-                            ),
-                    )
-                    .when(!general_sessions.is_empty(), |d| {
-                        let general_count = general_sessions.len();
-                        let general_collapsed =
-                            self.ai_panel.collapsed_contexts.contains("__general__");
-                        d.child(
-                            div()
-                                .id("ctx-card-general")
-                                .rounded_sm()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .id("ctx-row-general")
-                                        .px_1p5()
-                                        .py_1()
-                                        .rounded_sm()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(fg.opacity(0.08)))
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this
-                                                .ai_panel
-                                                .collapsed_contexts
-                                                .remove("__general__")
-                                            {
-                                                this.ai_panel
-                                                    .collapsed_contexts
-                                                    .insert("__general__".to_string());
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .w(px(10.0))
-                                                .text_size(px(10.0))
-                                                .text_color(muted)
-                                                .child(if general_collapsed {
-                                                    "▸"
-                                                } else {
-                                                    "▾"
-                                                }),
+                                                .child(fctx.name),
                                         )
                                         .child(
                                             div()
-                                                .w(px(3.0))
-                                                .h(px(14.0))
-                                                .rounded_full()
-                                                .bg(fg.opacity(0.32)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_size(px(11.0))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(fg)
-                                                .child("General"),
-                                        )
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .rounded_full()
-                                                .bg(fg.opacity(0.10))
-                                                .text_size(px(9.5))
-                                                .text_color(fg)
-                                                .child(format!("{general_count}")),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("ctx-plus-general")
-                                                .px_1p5()
+                                                .id("sidebar-clear-context-filter")
+                                                .debug_selector(|| {
+                                                    "sidebar-clear-context-filter".into()
+                                                })
+                                                .px_0p5()
                                                 .rounded_sm()
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(fg.opacity(0.16)))
-                                                .text_xs()
-                                                .text_color(fg)
-                                                .child("+")
+                                                .text_size(px(10.0))
+                                                .text_color(muted)
+                                                .child("×")
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.ai_panel.selected_context_id = None;
-                                                    this.new_tab(
-                                                        None, None, None, false, window, cx,
-                                                    );
+                                                    this.select_ai_context(None, window, cx);
                                                 })),
                                         ),
-                                )
-                                .when(!general_collapsed, |d| {
-                                    d.child(
+                                ),
+                        )
+                    })
+                    .when(
+                        active_sessions_tab == SidebarSessionsTab::History && history_count > 0,
+                        |d| {
+                            d.child(
+                                div()
+                                    .px_1p5()
+                                    .pt_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(
                                         div()
-                                            .ml_3()
-                                            .pl_1p5()
-                                            .border_l_1()
-                                            .border_color(border)
+                                            .id("sidebar-clear-history")
+                                            .debug_selector(|| "sidebar-clear-history".into())
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(fg.opacity(0.06))
+                                            .hover(|s| s.bg(error_col.opacity(0.22)))
+                                            .text_size(px(9.5))
+                                            .text_color(muted)
+                                            .child("Clear History")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let live_ids =
+                                                    this.collect_all_live_workspace_session_ids(cx);
+                                                let removed = cx
+                                                    .global_mut::<AppState>()
+                                                    .workspace_sessions
+                                                    .clear_history(now_ms(), &live_ids);
+                                                if removed > 0 {
+                                                    crate::app_state::notify_all_windows_workspace_sessions(cx);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-sessions-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_1p5()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(match active_sessions_tab {
+                                SidebarSessionsTab::Open => {
+                                    if open_live.is_empty() && open_dormant.is_empty() {
+                                        div()
+                                            .px_2()
+                                            .py_3()
+                                            .text_size(px(10.5))
+                                            .text_color(muted)
+                                            .child("No open sessions")
+                                            .into_any_element()
+                                    } else {
+                                        div()
                                             .flex()
                                             .flex_col()
                                             .gap_0p5()
-                                            .children(general_sessions.into_iter().map(|item| {
+                                            .children(open_live.into_iter().map(|item| {
                                                 self.render_sidebar_session_row(
                                                     item,
                                                     active_tab_id,
+                                                    show_ctx_badge,
                                                     done_col,
                                                     working_col,
                                                     waiting_col,
                                                     error_col,
                                                     cx,
                                                 )
-                                            })),
-                                    )
-                                }),
-                        )
-                    })
-                    .children(filtered_contexts.into_iter().map(|ctx| {
-                        let ctx_cloned = ctx.clone();
-                        let ctx_shell = ctx.clone();
-                        let ctx_id = ctx.id.clone();
-                        let ctx_menu_id = ctx.id.clone();
-                        let ctx_toggle_id = ctx.id.clone();
-                        let is_selected = selected_id == Some(ctx.id.as_str());
-                        let (swatch_rgb, _) = self.scheme.custom_color(ctx.color);
-                        let swatch = swatch_rgb.to_hsla();
+                                            }))
+                                            .children(open_dormant.into_iter().map(|rec| {
+                                                self.render_saved_session_row(
+                                                    rec,
+                                                    waiting_col,
+                                                    now,
+                                                    show_ctx_badge,
+                                                    true,
+                                                    cx,
+                                                )
+                                            }))
+                                            .into_any_element()
+                                    }
+                                }
+                                SidebarSessionsTab::Pinned => {
+                                    if pinned_live.is_empty() && pinned_dormant.is_empty() {
+                                        div()
+                                            .px_2()
+                                            .py_3()
+                                            .text_size(px(10.5))
+                                            .text_color(muted)
+                                            .child("Pin sessions with ☆ to keep them here")
+                                            .into_any_element()
+                                    } else {
+                                        let buckets = group_sessions_by_subtopic(
+                                            pinned_live,
+                                            pinned_dormant,
+                                        );
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .children(buckets.into_iter().map(|bucket| {
+                                                if let Some(topic_label) = bucket.label {
+                                                    let unique_ctx_id: Option<String> = {
+                                                        let mut iter = bucket
+                                                            .live
+                                                            .iter()
+                                                            .filter_map(|s| {
+                                                                s.context_id
+                                                                    .as_deref()
+                                                                    .filter(|c| !c.trim().is_empty())
+                                                            })
+                                                            .chain(
+                                                                bucket
+                                                                    .dormant
+                                                                    .iter()
+                                                                    .map(|r| r.context_id.as_str())
+                                                                    .filter(|c| !c.trim().is_empty()),
+                                                            );
+                                                        match iter.next() {
+                                                            Some(first)
+                                                                if iter.all(|id| id == first) =>
+                                                            {
+                                                                Some(first.to_string())
+                                                            }
+                                                            _ => None,
+                                                        }
+                                                    };
+                                                    let key = subtopic_collapse_key(
+                                                        unique_ctx_id
+                                                            .as_deref()
+                                                            .unwrap_or("__pinned__"),
+                                                        &topic_label,
+                                                    );
+                                                    let key_click = key.clone();
+                                                    let slug = subtopic_dom_slug(&topic_label);
+                                                    let collapsed = self
+                                                        .ai_panel
+                                                        .collapsed_subtopics
+                                                        .contains(&key);
+                                                    let item_count =
+                                                        bucket.live.len() + bucket.dormant.len();
+                                                    let hdr_id = match unique_ctx_id.as_deref() {
+                                                        Some(cid) => {
+                                                            format!("subtopic-hdr-{cid}-{slug}")
+                                                        }
+                                                        None => {
+                                                            format!("subtopic-hdr-pinned-{slug}")
+                                                        }
+                                                    };
+                                                    let hdr_dbg = hdr_id.clone();
+                                                    let topic_ctx = unique_ctx_id.as_deref().and_then(|cid| {
+                                                        self.ai_panel
+                                                            .catalog
+                                                            .contexts
+                                                            .iter()
+                                                            .find(|c| c.id == cid)
+                                                            .cloned()
+                                                    });
+                                                    let topic_for_launch = topic_label.clone();
+                                                    let plus_id = format!(
+                                                        "subtopic-plus-{}-{slug}",
+                                                        unique_ctx_id
+                                                            .as_deref()
+                                                            .unwrap_or("pinned")
+                                                    );
+                                                    let plus_dbg = plus_id.clone();
 
-                        let mut ctx_sessions: Vec<SidebarSessionItem> = all_sessions
-                            .iter()
-                            .filter(|s| {
-                                s.context_id.as_deref() == Some(ctx.id.as_str())
-                                    && (q_lower.is_empty()
-                                        || base_ids.contains(&ctx.id)
-                                        || matches_live_session(s, &q_lower))
-                            })
-                            .cloned()
-                            .collect();
-                        ctx_sessions.sort_by_key(|s| (!s.pinned, s.tab_idx));
-
-                        let mut ctx_dormant: Vec<WorkspaceSessionRecord> = dormant_sessions
-                            .iter()
-                            .filter(|r| {
-                                r.context_id == ctx.id
-                                    && (q_lower.is_empty()
-                                        || base_ids.contains(&ctx.id)
-                                        || matches_dormant_session(r, &q_lower))
-                            })
-                            .cloned()
-                            .collect();
-                        ctx_dormant.sort_by_key(|r| (!r.pinned, std::cmp::Reverse(r.last_active_at_ms)));
-
-                        let tab_count = ctx_sessions.len();
-                        let dormant_count = ctx_dormant.len();
-                        let has_error = ctx_sessions
-                            .iter()
-                            .any(|s| s.activity == AgentActivity::Error);
-                        let has_working = ctx_sessions
-                            .iter()
-                            .any(|s| s.activity == AgentActivity::Working);
-                        let has_waiting = ctx_sessions
-                            .iter()
-                            .any(|s| s.activity == AgentActivity::Waiting);
-                        let has_done = ctx_sessions
-                            .iter()
-                            .any(|s| s.activity == AgentActivity::Done);
-                        let has_children = is_selected || tab_count > 0 || dormant_count > 0;
-                        let is_expanded =
-                            has_children && !self.ai_panel.collapsed_contexts.contains(&ctx.id);
-                        let count_badge = if tab_count > 0 && dormant_count > 0 {
-                            Some(format!("{tab_count}·○{dormant_count}"))
-                        } else if tab_count > 0 {
-                            Some(format!("{tab_count}"))
-                        } else if dormant_count > 0 {
-                            Some(format!("○{dormant_count}"))
-                        } else {
-                            None
-                        };
-                        let subtopic_buckets = if is_expanded && (tab_count > 0 || dormant_count > 0)
-                        {
-                            group_sessions_by_subtopic(ctx_sessions, ctx_dormant)
-                        } else {
-                            Vec::new()
-                        };
-
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_0p5()
+                                                        .mt_0p5()
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(hdr_id))
+                                                                .debug_selector(move || {
+                                                                    hdr_dbg.clone()
+                                                                })
+                                                                .px_1()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.bg(fg.opacity(0.08)))
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if !this
+                                                                            .ai_panel
+                                                                            .collapsed_subtopics
+                                                                            .remove(&key_click)
+                                                                        {
+                                                                            this.ai_panel
+                                                                                .collapsed_subtopics
+                                                                                .insert(
+                                                                                    key_click
+                                                                                        .clone(),
+                                                                                );
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(9.0))
+                                                                        .text_size(px(9.0))
+                                                                        .text_color(muted)
+                                                                        .child(if collapsed {
+                                                                            "▸"
+                                                                        } else {
+                                                                            "▾"
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(9.5))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::BOLD,
+                                                                        )
+                                                                        .text_color(
+                                                                            accent_hsla
+                                                                                .opacity(0.9),
+                                                                        )
+                                                                        .child("#"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .text_size(px(10.0))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(fg.opacity(0.84))
+                                                                        .truncate()
+                                                                        .child(topic_label),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .px_1()
+                                                                        .rounded_sm()
+                                                                        .bg(fg.opacity(0.08))
+                                                                        .text_size(px(8.5))
+                                                                        .text_color(muted)
+                                                                        .child(format!(
+                                                                            "{item_count}"
+                                                                        )),
+                                                                )
+                                                                .when_some(
+                                                                    topic_ctx,
+                                                                    |d, ctx_topic| {
+                                                                        d.child(
+                                                                            div()
+                                                                                .id(
+                                                                                    SharedString::from(
+                                                                                        plus_id,
+                                                                                    ),
+                                                                                )
+                                                                                .debug_selector(
+                                                                                    move || {
+                                                                                        plus_dbg
+                                                                                            .clone()
+                                                                                    },
+                                                                                )
+                                                                                .px_1()
+                                                                                .rounded_sm()
+                                                                                .hover(|s| {
+                                                                                    s.bg(fg
+                                                                                        .opacity(
+                                                                                            0.18,
+                                                                                        ))
+                                                                                })
+                                                                                .text_size(px(10.0))
+                                                                                .text_color(muted)
+                                                                                .child("+")
+                                                                                .on_click(
+                                                                                    cx.listener(
+                                                                                        move |this,
+                                                                                              _,
+                                                                                              window,
+                                                                                              cx| {
+                                                                                            cx.stop_propagation();
+                                                                                            let agent = this.ai_panel.selected_agent;
+                                                                                            this.launch_context_agent_with_subtopic(
+                                                                                                &ctx_topic,
+                                                                                                None,
+                                                                                                Some(agent),
+                                                                                                Some(topic_for_launch.clone()),
+                                                                                                window,
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    ),
+                                                                                ),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .when(!collapsed, |sub| {
+                                                            sub.child(
+                                                                div()
+                                                                    .ml_2p5()
+                                                                    .pl_1()
+                                                                    .border_l_1()
+                                                                    .border_color(border)
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap_0p5()
+                                                                    .children(
+                                                                        bucket
+                                                                            .live
+                                                                            .into_iter()
+                                                                            .map(|item| {
+                                                                                self.render_sidebar_session_row(
+                                                                                    item,
+                                                                                    active_tab_id,
+                                                                                    show_ctx_badge,
+                                                                                    done_col,
+                                                                                    working_col,
+                                                                                    waiting_col,
+                                                                                    error_col,
+                                                                                    cx,
+                                                                                )
+                                                                            }),
+                                                                    )
+                                                                    .children(
+                                                                        bucket
+                                                                            .dormant
+                                                                            .into_iter()
+                                                                            .map(|rec| {
+                                                                                self.render_saved_session_row(
+                                                                                    rec,
+                                                                                    waiting_col,
+                                                                                    now,
+                                                                                    show_ctx_badge,
+                                                                                    false,
+                                                                                    cx,
+                                                                                )
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_0p5()
+                                                        .children(
+                                                            bucket.live.into_iter().map(|item| {
+                                                                self.render_sidebar_session_row(
+                                                                    item,
+                                                                    active_tab_id,
+                                                                    show_ctx_badge,
+                                                                    done_col,
+                                                                    working_col,
+                                                                    waiting_col,
+                                                                    error_col,
+                                                                    cx,
+                                                                )
+                                                            }),
+                                                        )
+                                                        .children(
+                                                            bucket.dormant.into_iter().map(
+                                                                |rec| {
+                                                                    self.render_saved_session_row(
+                                                                        rec,
+                                                                        waiting_col,
+                                                                        now,
+                                                                        show_ctx_badge,
+                                                                        false,
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            ),
+                                                        )
+                                                        .into_any_element()
+                                                }
+                                            }))
+                                            .into_any_element()
+                                    }
+                                }
+                                SidebarSessionsTab::History => {
+                                    if history_dormant.is_empty() {
+                                        div()
+                                            .px_2()
+                                            .py_3()
+                                            .text_size(px(10.5))
+                                            .text_color(muted)
+                                            .child("No archived sessions yet")
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .children(history_dormant.into_iter().map(|rec| {
+                                                self.render_saved_session_row(
+                                                    rec,
+                                                    waiting_col,
+                                                    now,
+                                                    show_ctx_badge,
+                                                    true,
+                                                    cx,
+                                                )
+                                            }))
+                                            .into_any_element()
+                                    }
+                                }
+                            }),
+                    ),
+            )
+            // Resizable Horizontal Divider between Sessions and Contexts
+            .child(
+                div()
+                    .id("sidebar-sessions-resize")
+                    .debug_selector(|| "sidebar-sessions-resize".into())
+                    .h(px(5.0))
+                    .w_full()
+                    .flex_shrink_0()
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .hover(|s| s.bg(accent_hsla.opacity(0.45)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.resize_drag = Some(ResizeDrag::SessionsHeight {
+                                start_y: f32::from(ev.position.y),
+                                start_height: this.ai_panel.sessions_height,
+                            });
+                            cx.notify();
+                        }),
+                    ),
+            )
+            // Bottom Contexts Launcher Area (no nested session rows)
+            .child(
+                div()
+                    .id("sidebar-contexts-area")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
                         div()
-                            .id(SharedString::from(format!("ctx-card-{}", ctx.id)))
-                            .rounded_sm()
-                            .bg(if is_selected {
-                                card_bg
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .border_1()
-                            .border_color(if is_selected {
-                                swatch.opacity(0.55)
-                            } else {
-                                gpui::transparent_black()
-                            })
+                            .px_2()
+                            .py_1()
+                            .bg(fg.opacity(0.02))
+                            .border_b_1()
+                            .border_color(border)
                             .flex()
-                            .flex_col()
+                            .items_center()
+                            .justify_between()
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("ctx-row-{}", ctx.id)))
-                                    .px_1p5()
-                                    .py_1()
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(muted)
+                                    .child("CONTEXTS"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-contexts-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_1p5()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(filtered_contexts.into_iter().map(|ctx| {
+                                let ctx_cloned = ctx.clone();
+                                let ctx_shell = ctx.clone();
+                                let ctx_id = ctx.id.clone();
+                                let ctx_menu_id = ctx.id.clone();
+                                let is_selected = selected_id == Some(ctx.id.as_str());
+                                let (swatch_rgb, _) = self.scheme.custom_color(ctx.color);
+                                let swatch = swatch_rgb.to_hsla();
+
+                                let live_in_ctx = all_sessions
+                                    .iter()
+                                    .filter(|s| s.context_id.as_deref() == Some(ctx.id.as_str()));
+                                let mut ctx_open_count = 0usize;
+                                let mut has_error = false;
+                                let mut has_working = false;
+                                let mut has_waiting = false;
+                                let mut has_done = false;
+                                for s in live_in_ctx {
+                                    if !s.pinned {
+                                        ctx_open_count += 1;
+                                    }
+                                    match s.activity {
+                                        AgentActivity::Error => has_error = true,
+                                        AgentActivity::Working => has_working = true,
+                                        AgentActivity::Waiting => has_waiting = true,
+                                        AgentActivity::Done => has_done = true,
+                                        AgentActivity::Idle => {}
+                                    }
+                                }
+                                ctx_open_count += dormant_sessions
+                                    .iter()
+                                    .filter(|r| {
+                                        r.context_id == ctx.id
+                                            && classify_dormant_record(r, now)
+                                                == SessionBucket::Open
+                                    })
+                                    .count();
+
+                                let has_chips = is_selected
+                                    && (ctx.context_files.any() || !ctx.sub_repos.is_empty());
+
+                                div()
+                                    .id(SharedString::from(format!("ctx-card-{}", ctx.id)))
                                     .rounded_sm()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(fg.opacity(0.08)))
+                                    .bg(if is_selected {
+                                        card_bg
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        swatch.opacity(0.55)
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
                                     .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_or_focus_ai_context(ctx_id.clone(), window, cx);
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(
-                                            move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                                cx.stop_propagation();
-                                                this.open_context_menu(
-                                                    ContextMenuTarget::Hub {
-                                                        context_id: ctx_menu_id.clone(),
-                                                    },
-                                                    ev.position,
-                                                    cx,
-                                                );
-                                            },
-                                        ),
-                                    )
+                                    .flex_col()
                                     .child(
                                         div()
-                                            .id(SharedString::from(format!(
-                                                "ctx-toggle-{}",
-                                                ctx.id
-                                            )))
+                                            .id(SharedString::from(format!("ctx-row-{}", ctx.id)))
                                             .debug_selector({
                                                 let id = ctx.id.clone();
-                                                move || format!("ctx-toggle-{id}")
-                                            })
-                                            .w(px(12.0))
-                                            .text_center()
-                                            .text_size(px(10.0))
-                                            .text_color(muted)
-                                            .child(if is_expanded { "▾" } else { "▸" })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if !this
-                                                    .ai_panel
-                                                    .collapsed_contexts
-                                                    .remove(&ctx_toggle_id)
-                                                {
-                                                    this.ai_panel
-                                                        .collapsed_contexts
-                                                        .insert(ctx_toggle_id.clone());
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(div().w(px(3.0)).h(px(16.0)).rounded_full().bg(swatch))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(11.0))
-                                            .font_weight(if is_selected {
-                                                gpui::FontWeight::BOLD
-                                            } else {
-                                                gpui::FontWeight::MEDIUM
-                                            })
-                                            .text_color(fg)
-                                            .truncate()
-                                            .child(ctx.name.clone()),
-                                    )
-                                    .when(has_error, |d| {
-                                        d.child(
-                                            div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(error_col),
-                                        )
-                                    })
-                                    .when(!has_error && has_working, |d| {
-                                        d.child(
-                                            div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(working_col),
-                                        )
-                                    })
-                                    .when(!has_error && !has_working && has_waiting, |d| {
-                                        d.child(
-                                            div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(waiting_col),
-                                        )
-                                    })
-                                    .when(
-                                        !has_error && !has_working && !has_waiting && has_done,
-                                        |d| {
-                                            d.child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(done_col),
-                                            )
-                                        },
-                                    )
-                                    .when_some(count_badge, |d, badge| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .rounded_full()
-                                                .bg(swatch.opacity(if tab_count > 0 {
-                                                    0.24
-                                                } else {
-                                                    0.12
-                                                }))
-                                                .text_size(px(9.5))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(if tab_count > 0 { fg } else { muted })
-                                                .child(badge),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("ctx-shell-{}", ctx.id)))
-                                            .debug_selector({
-                                                let id = ctx.id.clone();
-                                                move || format!("ctx-shell-{id}")
-                                            })
-                                            .px_1()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(fg.opacity(0.16)))
-                                            .text_size(px(10.0))
-                                            .text_color(muted)
-                                            .child(">_")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.new_clean_tab_in_context(
-                                                    Some(&ctx_shell),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("ctx-plus-{}", ctx.id)))
-                                            .debug_selector({
-                                                let id = ctx.id.clone();
-                                                move || format!("ctx-plus-{id}")
+                                                move || format!("ctx-row-{id}")
                                             })
                                             .px_1p5()
+                                            .py_1()
                                             .rounded_sm()
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(fg.opacity(0.16)))
-                                            .text_xs()
-                                            .text_color(fg)
-                                            .child("+")
+                                            .hover(|s| s.bg(fg.opacity(0.08)))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                let agent = this.ai_panel.selected_agent;
-                                                this.launch_context_agent(
-                                                    &ctx_cloned,
-                                                    None,
-                                                    Some(agent),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            )
-                            .when(is_expanded && !subtopic_buckets.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .ml_3()
-                                        .pl_1p5()
-                                        .pb_1()
-                                        .border_l_1()
-                                        .border_color(swatch.opacity(0.35))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .children(subtopic_buckets.into_iter().map(|bucket| {
-                                            if let Some(topic_label) = bucket.label {
-                                                let key = subtopic_collapse_key(&ctx.id, &topic_label);
-                                                let key_click = key.clone();
-                                                let slug = subtopic_dom_slug(&topic_label);
-                                                let collapsed = self
-                                                    .ai_panel
-                                                    .collapsed_subtopics
-                                                    .contains(&key);
-                                                let item_count =
-                                                    bucket.live.len() + bucket.dormant.len();
-                                                let ctx_topic = ctx.clone();
-                                                let topic_for_launch = topic_label.clone();
-                                                let hdr_id =
-                                                    format!("subtopic-hdr-{}-{slug}", ctx.id);
-                                                let plus_id =
-                                                    format!("subtopic-plus-{}-{slug}", ctx.id);
-                                                let hdr_dbg = hdr_id.clone();
-                                                let plus_dbg = plus_id.clone();
-
+                                                if this.ai_panel.selected_context_id.as_deref()
+                                                    == Some(ctx_id.as_str())
+                                                {
+                                                    this.select_ai_context(None, window, cx);
+                                                } else {
+                                                    this.select_ai_context(
+                                                        Some(ctx_id.clone()),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(
+                                                    move |this,
+                                                          ev: &gpui::MouseDownEvent,
+                                                          _,
+                                                          cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_context_menu(
+                                                            ContextMenuTarget::Hub {
+                                                                context_id: ctx_menu_id.clone(),
+                                                            },
+                                                            ev.position,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
+                                            .child(
                                                 div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_0p5()
-                                                    .mt_0p5()
-                                                    .child(
+                                                    .w(px(3.0))
+                                                    .h(px(16.0))
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .bg(swatch),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(if is_selected {
+                                                        gpui::FontWeight::BOLD
+                                                    } else {
+                                                        gpui::FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(fg)
+                                                    .truncate()
+                                                    .child(ctx.name.clone()),
+                                            )
+                                            .when(has_error, |d| {
+                                                d.child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(error_col),
+                                                )
+                                            })
+                                            .when(!has_error && has_working, |d| {
+                                                d.child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(working_col),
+                                                )
+                                            })
+                                            .when(
+                                                !has_error && !has_working && has_waiting,
+                                                |d| {
+                                                    d.child(
                                                         div()
-                                                            .id(SharedString::from(hdr_id))
-                                                            .debug_selector(move || hdr_dbg.clone())
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(waiting_col),
+                                                    )
+                                                },
+                                            )
+                                            .when(
+                                                !has_error
+                                                    && !has_working
+                                                    && !has_waiting
+                                                    && has_done,
+                                                |d| {
+                                                    d.child(
+                                                        div()
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(done_col),
+                                                    )
+                                                },
+                                            )
+                                            .when(ctx_open_count > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .rounded_full()
+                                                        .bg(swatch.opacity(0.22))
+                                                        .text_size(px(9.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(fg)
+                                                        .child(format!("{ctx_open_count}")),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ctx-shell-{}",
+                                                        ctx.id
+                                                    )))
+                                                    .debug_selector({
+                                                        let id = ctx.id.clone();
+                                                        move || format!("ctx-shell-{id}")
+                                                    })
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(fg.opacity(0.16)))
+                                                    .text_size(px(10.0))
+                                                    .text_color(muted)
+                                                    .child(">_")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.new_clean_tab_in_context(
+                                                                Some(&ctx_shell),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ctx-plus-{}",
+                                                        ctx.id
+                                                    )))
+                                                    .debug_selector({
+                                                        let id = ctx.id.clone();
+                                                        move || format!("ctx-plus-{id}")
+                                                    })
+                                                    .px_1p5()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(fg.opacity(0.16)))
+                                                    .text_xs()
+                                                    .text_color(fg)
+                                                    .child("+")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            let agent =
+                                                                this.ai_panel.selected_agent;
+                                                            this.launch_context_agent(
+                                                                &ctx_cloned,
+                                                                None,
+                                                                Some(agent),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .when(has_chips, |d| {
+                                        let mut doc_kinds = Vec::new();
+                                        if ctx.context_files.agents_md {
+                                            doc_kinds.push(ContextFileKind::AgentsMd);
+                                        }
+                                        if ctx.context_files.claude_md {
+                                            doc_kinds.push(ContextFileKind::ClaudeMd);
+                                        }
+                                        if ctx.context_files.context_md {
+                                            doc_kinds.push(ContextFileKind::ContextMd);
+                                        }
+                                        d.child(
+                                            div()
+                                                .px_2()
+                                                .pb_1p5()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .children(doc_kinds.into_iter().enumerate().map(
+                                                    |(di, kind)| {
+                                                        let ctx_doc = ctx.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "ctx-doc-{}-{di}",
+                                                                ctx.id
+                                                            )))
                                                             .px_1()
                                                             .py_0p5()
                                                             .rounded_sm()
                                                             .cursor_pointer()
-                                                            .hover(|s| s.bg(fg.opacity(0.08)))
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_1()
+                                                            .bg(fg.opacity(0.06))
+                                                            .hover(|s| s.bg(fg.opacity(0.14)))
+                                                            .text_size(px(8.5))
+                                                            .text_color(muted)
+                                                            .child(kind.filename())
                                                             .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if !this
-                                                                        .ai_panel
-                                                                        .collapsed_subtopics
-                                                                        .remove(&key_click)
-                                                                    {
-                                                                        this.ai_panel
-                                                                            .collapsed_subtopics
-                                                                            .insert(key_click.clone());
-                                                                    }
-                                                                    cx.notify();
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.open_or_scaffold_context_doc(
+                                                                        &ctx_doc,
+                                                                        kind,
+                                                                        window,
+                                                                        cx,
+                                                                    );
                                                                 },
                                                             ))
-                                                            .child(
-                                                                div()
-                                                                    .w(px(9.0))
-                                                                    .text_size(px(9.0))
-                                                                    .text_color(muted)
-                                                                    .child(if collapsed {
-                                                                        "▸"
-                                                                    } else {
-                                                                        "▾"
-                                                                    }),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(9.5))
-                                                                    .font_weight(
-                                                                        gpui::FontWeight::BOLD,
-                                                                    )
-                                                                    .text_color(swatch.opacity(0.9))
-                                                                    .child("#"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .text_size(px(10.0))
-                                                                    .font_weight(
-                                                                        gpui::FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(fg.opacity(0.84))
-                                                                    .truncate()
-                                                                    .child(topic_label),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .px_1()
-                                                                    .rounded_sm()
-                                                                    .bg(fg.opacity(0.08))
-                                                                    .text_size(px(8.5))
-                                                                    .text_color(muted)
-                                                                    .child(format!("{item_count}")),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .id(SharedString::from(plus_id))
-                                                                    .debug_selector(move || {
-                                                                        plus_dbg.clone()
-                                                                    })
-                                                                    .px_1()
-                                                                    .rounded_sm()
-                                                                    .hover(|s| s.bg(fg.opacity(0.18)))
-                                                                    .text_size(px(10.0))
-                                                                    .text_color(muted)
-                                                                    .child("+")
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, window, cx| {
-                                                                            cx.stop_propagation();
-                                                                            let agent = this
-                                                                                .ai_panel
-                                                                                .selected_agent;
-                                                                            this.launch_context_agent_with_subtopic(
-                                                                                &ctx_topic,
-                                                                                None,
-                                                                                Some(agent),
-                                                                                Some(topic_for_launch.clone()),
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                            ),
-                                                    )
-                                                    .when(!collapsed, |sub| {
-                                                        sub.child(
+                                                    },
+                                                ))
+                                                .children(
+                                                    ctx.sub_repos.iter().take(6).enumerate().map(
+                                                        |(ri, repo)| {
+                                                            let ctx_repo = ctx.clone();
+                                                            let repo_path = repo.path.clone();
+                                                            let repo_name = repo.name.clone();
                                                             div()
-                                                                .ml_2p5()
-                                                                .pl_1()
-                                                                .border_l_1()
-                                                                .border_color(border)
-                                                                .flex()
-                                                                .flex_col()
-                                                                .gap_0p5()
-                                                                .children(
-                                                                    bucket.live.into_iter().map(
-                                                                        |item| {
-                                                                            self.render_sidebar_session_row(
-                                                                                item,
-                                                                                active_tab_id,
-                                                                                done_col,
-                                                                                working_col,
-                                                                                waiting_col,
-                                                                                error_col,
-                                                                                cx,
-                                                                            )
-                                                                        },
-                                                                    ),
-                                                                )
-                                                                .children(
-                                                                    bucket.dormant.into_iter().map(
-                                                                        |rec| {
-                                                                            self.render_saved_session_row(
-                                                                                rec,
-                                                                                waiting_col,
-                                                                                cx,
-                                                                            )
-                                                                        },
-                                                                    ),
-                                                                ),
-                                                        )
-                                                    })
-                                                    .into_any_element()
-                                            } else {
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_0p5()
-                                                    .children(bucket.live.into_iter().map(|item| {
-                                                        self.render_sidebar_session_row(
-                                                            item,
-                                                            active_tab_id,
-                                                            done_col,
-                                                            working_col,
-                                                            waiting_col,
-                                                            error_col,
-                                                            cx,
-                                                        )
-                                                    }))
-                                                    .children(bucket.dormant.into_iter().map(|rec| {
-                                                        self.render_saved_session_row(
-                                                            rec,
-                                                            waiting_col,
-                                                            cx,
-                                                        )
-                                                    }))
-                                                    .into_any_element()
-                                            }
-                                        })),
-                                )
-                            })
-                    })),
+                                                                .id(SharedString::from(format!(
+                                                                    "ctx-repo-{}-{ri}",
+                                                                    ctx.id
+                                                                )))
+                                                                .px_1()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .cursor_pointer()
+                                                                .bg(swatch.opacity(0.12))
+                                                                .hover(|s| {
+                                                                    s.bg(swatch.opacity(0.24))
+                                                                })
+                                                                .text_size(px(8.5))
+                                                                .text_color(fg.opacity(0.85))
+                                                                .child(repo_name)
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        let agent = this
+                                                                            .ai_panel
+                                                                            .selected_agent;
+                                                                        this.launch_context_agent(
+                                                                            &ctx_repo,
+                                                                            Some(
+                                                                                repo_path.as_path(),
+                                                                            ),
+                                                                            Some(agent),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                        },
+                                                    ),
+                                                ),
+                                        )
+                                    })
+                            })),
+                    ),
             )
-            // Collapsible SKILLS Section (resizable vertically + grouped in folders: Projeto / Shared-Hub / Globais)
-            .child(
-                div()
-                    .when(skills_open, |d| d.h(px(skills_h)).flex_shrink_0())
+            // Collapsible SKILLS Section (only rendered when enabled in Settings)
+            .when(show_skills, |d| {
+                d.child(
+                    div()
+                        .when(skills_open, |d| d.h(px(skills_h)).flex_shrink_0())
                     .flex()
                     .flex_col()
                     .when(skills_open, |d| {
@@ -2566,7 +2969,8 @@ impl TermWindow {
                                 })),
                         )
                     }),
-            )
+                )
+            })
             .child(
                 div()
                     .p_2()
@@ -2628,6 +3032,7 @@ impl TermWindow {
         &self,
         item: SidebarSessionItem,
         active_tab_id: Option<u64>,
+        show_context_badge: bool,
         done_col: gpui::Hsla,
         working_col: gpui::Hsla,
         waiting_col: gpui::Hsla,
@@ -2639,7 +3044,6 @@ impl TermWindow {
         let accent_hsla = self.scheme.remote.to_hsla();
         let tab_idx = item.tab_idx;
         let tab_id = item.tab_id;
-        let ctx_id = item.context_id;
         let is_active = active_tab_id == Some(tab_id);
         let swatch = self.scheme.custom_color(item.color).0.to_hsla();
         let dot_col = match item.activity {
@@ -2682,9 +3086,6 @@ impl TermWindow {
             .items_center()
             .gap_1()
             .on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(cid) = ctx_id.clone() {
-                    this.ai_panel.selected_context_id = Some(cid);
-                }
                 this.view_mode = crate::window::ViewMode::Terminal;
                 this.select_tab(tab_idx, window, cx);
             }))
@@ -2735,6 +3136,21 @@ impl TermWindow {
                     .truncate()
                     .child(item.title),
             )
+            .when(show_context_badge, |d| {
+                d.when_some(item.context_name, |d, cname| {
+                    d.child(
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(fg.opacity(0.08))
+                            .text_size(px(8.5))
+                            .text_color(muted)
+                            .max_w(px(62.0))
+                            .truncate()
+                            .child(cname),
+                    )
+                })
+            })
             // Right-aligned: context pie (1/8 steps) then agent icon. No text.
             .when_some(item.context_pct, |d, pct| {
                 let pie_col = match pct {
@@ -2824,20 +3240,27 @@ impl TermWindow {
         &self,
         rec: WorkspaceSessionRecord,
         waiting_col: gpui::Hsla,
+        now: u64,
+        show_context_badge: bool,
+        show_age: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let fg = self.scheme.foreground.to_hsla();
         let muted = fg.opacity(0.56);
-        let ctx_color = rec
-            .parsed_color()
-            .or_else(|| {
+        let ctx_meta = (!rec.context_id.trim().is_empty())
+            .then(|| {
                 self.ai_panel
                     .catalog
                     .contexts
                     .iter()
                     .find(|c| c.id == rec.context_id)
-                    .map(|c| c.color)
+                    .map(|c| (c.name.clone(), c.color))
             })
+            .flatten();
+        let ctx_name = ctx_meta.as_ref().map(|(n, _)| n.clone());
+        let ctx_color = rec
+            .parsed_color()
+            .or_else(|| ctx_meta.as_ref().map(|(_, c)| *c))
             .unwrap_or(CustomColor::Blue);
         let swatch = self.scheme.custom_color(ctx_color).0.to_hsla();
         let rec_id = rec.id.clone();
@@ -2853,8 +3276,9 @@ impl TermWindow {
         let dbg_edit = rec_id.clone();
         let dbg_del = rec_id.clone();
         let title = rec.display_title().to_string();
-        let agent_label = rec.agent_profile.map(|a| a.id());
+        let agent_profile = rec.agent_profile;
         let pinned = rec.pinned;
+        let age_label = show_age.then(|| format_relative_age(rec.last_active_at_ms, now));
 
         div()
             .id(SharedString::from(format!("sidebar-saved-{rec_id}")))
@@ -2907,15 +3331,40 @@ impl TermWindow {
                     .truncate()
                     .child(title),
             )
-            .when_some(agent_label, |d, lbl| {
+            .when(show_context_badge, |d| {
+                d.when_some(ctx_name, |d, cname| {
+                    d.child(
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(fg.opacity(0.08))
+                            .text_size(px(8.5))
+                            .text_color(muted)
+                            .max_w(px(62.0))
+                            .truncate()
+                            .child(cname),
+                    )
+                })
+            })
+            .when_some(age_label, |d, age| {
                 d.child(
                     div()
                         .px_1()
                         .rounded_sm()
-                        .bg(fg.opacity(0.08))
+                        .bg(fg.opacity(0.07))
                         .text_size(px(8.5))
                         .text_color(muted)
-                        .child(lbl),
+                        .flex_shrink_0()
+                        .child(age),
+                )
+            })
+            .when_some(agent_profile, |d, agent| {
+                d.child(
+                    svg()
+                        .path(format!("icons/agent-{}.svg", agent.id()))
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(fg.opacity(0.62)),
                 )
             })
             .child(
@@ -4173,24 +4622,25 @@ fn subtopic_dom_slug(topic: &str) -> String {
     }
 }
 
-fn matches_live_session(s: &SidebarSessionItem, q_lower: &str) -> bool {
-    s.title.to_ascii_lowercase().contains(q_lower)
-        || s.subtopic
-            .as_deref()
-            .is_some_and(|t| t.to_ascii_lowercase().contains(q_lower))
-        || s.agent_profile
-            .is_some_and(|a| a.label().to_ascii_lowercase().contains(q_lower))
+fn activity_sort_rank(activity: AgentActivity) -> u8 {
+    match activity {
+        AgentActivity::Working => 0,
+        AgentActivity::Waiting => 1,
+        AgentActivity::Error => 2,
+        AgentActivity::Done => 3,
+        AgentActivity::Idle => 4,
+    }
 }
 
-fn matches_dormant_session(rec: &WorkspaceSessionRecord, q_lower: &str) -> bool {
-    rec.display_title().to_ascii_lowercase().contains(q_lower)
-        || rec
-            .subtopic
-            .as_deref()
-            .is_some_and(|t| t.to_ascii_lowercase().contains(q_lower))
-        || rec
-            .agent_profile
-            .is_some_and(|a| a.label().to_ascii_lowercase().contains(q_lower))
+fn matches_session_query(
+    title: &str,
+    subtopic: Option<&str>,
+    agent_profile: Option<AgentProfile>,
+    q_lower: &str,
+) -> bool {
+    title.to_ascii_lowercase().contains(q_lower)
+        || subtopic.is_some_and(|t| t.to_ascii_lowercase().contains(q_lower))
+        || agent_profile.is_some_and(|a| a.label().to_ascii_lowercase().contains(q_lower))
 }
 
 struct SubtopicBucket {
@@ -4345,7 +4795,7 @@ mod e2e_tests {
         vcx.executor().advance_clock(Duration::from_millis(50));
         vcx.run_until_parked();
 
-        // 1. Verify Workspace hubs and skills were discovered asynchronously
+        // 1. Verify Workspace hubs were discovered asynchronously and skills scan is deferred by default
         window
             .read_with(&vcx, |win, _| {
                 let names: Vec<&str> = win
@@ -4358,13 +4808,15 @@ mod e2e_tests {
                 assert!(names.contains(&"DevOps-Hub"), "contexts={names:?}");
                 assert!(names.contains(&"Infra-Hub"), "contexts={names:?}");
                 assert!(
-                    win.ai_panel
-                        .skills
-                        .iter()
-                        .any(|s| s.name == "log-inspector")
+                    win.ai_panel.skills.is_empty(),
+                    "skills scan must be deferred while show_skills_sidebar is false"
                 );
             })
             .unwrap();
+        assert!(
+            vcx.debug_bounds("sidebar-section-skills").is_none(),
+            "Skills section must be hidden by default"
+        );
 
         // 2. Select DevOps-Hub -> verify Empty-Context Panel (0 tabs in DevOps-Hub, 1 global tab remains)
         window
@@ -4433,11 +4885,20 @@ mod e2e_tests {
             .unwrap();
         vcx.simulate_keystrokes(KEY_SKILL_LAUNCHER);
         vcx.run_until_parked();
+        vcx.executor().advance_clock(Duration::from_millis(50));
+        vcx.run_until_parked();
         window
             .read_with(&vcx, |win, _| {
                 assert!(
                     win.ai_panel.skill_launcher.is_some(),
                     "Cmd+Shift+S must open Skill Launcher"
+                );
+                assert!(
+                    win.ai_panel
+                        .skills
+                        .iter()
+                        .any(|s| s.name == "log-inspector"),
+                    "opening Skill Launcher must scan skills on demand"
                 );
                 assert_eq!(win.ai_panel.selected_agent, AgentProfile::Agy);
             })
@@ -4627,6 +5088,35 @@ mod e2e_tests {
             })
             .unwrap();
 
+        // Verify Skills section is hidden by default and Skill Launcher scans on demand
+        assert!(
+            vcx.debug_bounds("sidebar-section-skills").is_none(),
+            "Skills section must be hidden by default"
+        );
+        window
+            .update(&mut vcx, |win, window, cx| {
+                win.open_skill_launcher(window, cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        window
+            .read_with(&vcx, |win, _| {
+                assert!(win.ai_panel.skill_launcher.is_some());
+            })
+            .unwrap();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+
+        // Enable Skills sidebar in Settings -> section appears and scans on demand
+        window
+            .update(&mut vcx, |win, _, cx| {
+                cx.global_mut::<AppState>().settings.show_skills_sidebar = true;
+                win.on_settings_updated(cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
         // Click sidebar-skill-launcher-btn -> opens Skill Launcher, Escape closes it
         let launcher_btn_bounds = vcx
             .debug_bounds("sidebar-skill-launcher-btn")
@@ -4664,13 +5154,64 @@ mod e2e_tests {
             })
             .unwrap();
 
-        // Click ctx-all-sessions -> clears active context filter so OPEN SESSIONS shows all tabs
-        let all_bounds = vcx
-            .debug_bounds("ctx-all-sessions")
-            .expect("ctx-all-sessions bounds");
-        vcx.simulate_click(all_bounds.center(), gpui::Modifiers::none());
+        // Click sidebar-clear-context-filter -> verify context filter actually filters rendered rows,
+        // and clearing restores all unpinned session rows.
+        let (active_ctx_id, matching_open_ids, other_open_ids) = window
+            .read_with(&vcx, |win, cx| {
+                let active_ctx_id = win
+                    .ai_panel
+                    .selected_context_id
+                    .clone()
+                    .expect("expected active context filter before clearing");
+                let mut matching = Vec::new();
+                let mut other = Vec::new();
+                for t in &win.tabs {
+                    let tr = t.read(cx);
+                    if tr.pinned {
+                        continue;
+                    }
+                    if tr.ai_context_id.as_deref() == Some(active_ctx_id.as_str()) {
+                        matching.push(tr.id);
+                    } else {
+                        other.push(tr.id);
+                    }
+                }
+                (active_ctx_id, matching, other)
+            })
+            .unwrap();
+        assert!(
+            !matching_open_ids.is_empty(),
+            "expected at least one open tab in filtered context {active_ctx_id}"
+        );
+        for tid in &matching_open_ids {
+            let sel: &'static str = Box::leak(format!("sidebar-session-{tid}").into_boxed_str());
+            assert!(
+                vcx.debug_bounds(sel).is_some(),
+                "matching tab {tid} must be visible while filtered to {active_ctx_id}"
+            );
+        }
+        for tid in &other_open_ids {
+            let sel: &'static str = Box::leak(format!("sidebar-session-{tid}").into_boxed_str());
+            assert!(
+                vcx.debug_bounds(sel).is_none(),
+                "non-matching tab {tid} must be hidden while filtered to {active_ctx_id}"
+            );
+        }
+
+        let clear_bounds = vcx
+            .debug_bounds("sidebar-clear-context-filter")
+            .expect("sidebar-clear-context-filter bounds");
+        vcx.simulate_click(clear_bounds.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
         vcx.refresh().unwrap();
+
+        for tid in matching_open_ids.iter().chain(other_open_ids.iter()) {
+            let sel: &'static str = Box::leak(format!("sidebar-session-{tid}").into_boxed_str());
+            assert!(
+                vcx.debug_bounds(sel).is_some(),
+                "tab {tid} must be visible after clearing context filter"
+            );
+        }
 
         let (first_tab_id, last_tab_id, tab_count_before_close) = window
             .read_with(&vcx, |win, cx| {
@@ -4751,7 +5292,7 @@ mod e2e_tests {
         vcx.run_until_parked();
         vcx.refresh().unwrap();
 
-        // Pin the parallel session via sidebar star button -> renders in PINNED strip
+        // Pin the parallel session via sidebar star button -> moves OUT of Open and INTO Pinned tab
         let pin_selector: &'static str =
             Box::leak(format!("sidebar-session-pin-{parallel_tab_id}").into_boxed_str());
         let pin_bounds = vcx
@@ -4761,11 +5302,21 @@ mod e2e_tests {
         vcx.run_until_parked();
         vcx.refresh().unwrap();
 
-        let pinned_strip_selector: &'static str =
-            Box::leak(format!("pinned-session-{parallel_tab_id}").into_boxed_str());
+        let sess_selector: &'static str =
+            Box::leak(format!("sidebar-session-{parallel_tab_id}").into_boxed_str());
         assert!(
-            vcx.debug_bounds(pinned_strip_selector).is_some(),
-            "pinned session must appear in PINNED strip"
+            vcx.debug_bounds(sess_selector).is_none(),
+            "pinned session must leave Open tab immediately (no duplicates)"
+        );
+        let pinned_tab_bounds = vcx
+            .debug_bounds("sidebar-tab-pinned")
+            .expect("sidebar-tab-pinned bounds");
+        vcx.simulate_click(pinned_tab_bounds.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+        assert!(
+            vcx.debug_bounds(sess_selector).is_some(),
+            "pinned session must appear inside Pinned tab"
         );
         window
             .read_with(&vcx, |win, cx| {
@@ -4817,24 +5368,33 @@ mod e2e_tests {
             })
             .unwrap();
 
-        // Collapse and re-expand DevOps-Hub context folder
-        let toggle_bounds = vcx
-            .debug_bounds("ctx-toggle-workspace:devops-hub")
-            .expect("ctx-toggle-workspace:devops-hub bounds");
-        vcx.simulate_click(toggle_bounds.center(), gpui::Modifiers::none());
+        // Clear context filter chip restores unfiltered view; clicking context toggles filter back on
+        let clear_bounds = vcx
+            .debug_bounds("sidebar-clear-context-filter")
+            .expect("sidebar-clear-context-filter bounds");
+        vcx.simulate_click(clear_bounds.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
         vcx.refresh().unwrap();
-        let nested_selector: &'static str =
-            Box::leak(format!("sidebar-session-{parallel_tab_id}").into_boxed_str());
-        assert!(vcx.debug_bounds(nested_selector).is_none());
+        window
+            .read_with(&vcx, |win, _| {
+                assert!(win.ai_panel.selected_context_id.is_none());
+            })
+            .unwrap();
 
-        let toggle_bounds = vcx
-            .debug_bounds("ctx-toggle-workspace:devops-hub")
-            .expect("ctx-toggle-workspace:devops-hub bounds on expand");
-        vcx.simulate_click(toggle_bounds.center(), gpui::Modifiers::none());
+        let devops_row_bounds = vcx
+            .debug_bounds("ctx-row-workspace:devops-hub")
+            .expect("ctx-row-workspace:devops-hub bounds");
+        vcx.simulate_click(devops_row_bounds.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
         vcx.refresh().unwrap();
-        assert!(vcx.debug_bounds(nested_selector).is_some());
+        window
+            .read_with(&vcx, |win, _| {
+                assert_eq!(
+                    win.ai_panel.selected_context_id.as_deref(),
+                    Some("workspace:devops-hub")
+                );
+            })
+            .unwrap();
 
         // Re-expand Skills section for step 9
         let skills_hdr_bounds = vcx
@@ -5125,7 +5685,7 @@ mod e2e_tests {
                         agent_profile: Some(AgentProfile::Claude),
                         agent_session_id: Some("claude-sess-k8s-42".to_string()),
                         subtopic: Some("  Kubernetes  ".to_string()),
-                        pinned: false,
+                        pinned: true,
                         custom_title: Some("Ingress Debug".to_string()),
                     },
                     &ctx_path,
@@ -5149,7 +5709,7 @@ mod e2e_tests {
                         agent_profile: Some(AgentProfile::Claude),
                         agent_session_id: Some("claude-sess-oidc-99".to_string()),
                         subtopic: Some("Auth".to_string()),
-                        pinned: false,
+                        pinned: true,
                         custom_title: Some("OIDC Flow".to_string()),
                     },
                     &ctx_path,
@@ -5177,6 +5737,12 @@ mod e2e_tests {
         });
 
         let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let pinned_tab_bounds = vcx
+            .debug_bounds("sidebar-tab-pinned")
+            .expect("sidebar-tab-pinned bounds");
+        vcx.simulate_click(pinned_tab_bounds.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
         assert!(
             vcx.debug_bounds(leak(format!("subtopic-hdr-{ctx_id}-kubernetes")))
                 .is_some()
@@ -5285,6 +5851,429 @@ mod e2e_tests {
                 );
             })
             .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn e2e_sessions_24h_archive_history_cap_pin_and_pure_shell_filtering(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let dir = temp_e2e_dir("archive-24h");
+        let projects = dir.join("Workspace");
+        let hub = projects.join("Alpha-Hub");
+        fs::create_dir_all(&hub).unwrap();
+        fs::write(hub.join("AGENTS.md"), "# Alpha\n").unwrap();
+
+        cx.update(|cx| {
+            let mut state = AppState::new();
+            state.settings.shell = "/bin/sh".to_string();
+            state.ai_context_config.roots = vec![ContextRoot {
+                path: projects.to_string_lossy().into_owned(),
+                enabled: true,
+                hub_mode: true,
+            }];
+            state.ai_context_config.sidebar_open = true;
+            state.custom_tabs.entries.clear();
+            state.workspace_sessions = crate::workspace_sessions::WorkspaceSessionsStore::in_memory();
+            cx.set_global(state);
+            register_keybindings(cx);
+        });
+
+        let window = cx.add_window(|window, cx| {
+            let mut win = TermWindow::new(1, window, cx);
+            win.open_initial_tab(
+                None,
+                Some(dir.to_string_lossy().into_owned()),
+                None,
+                window,
+                cx,
+            );
+            win
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        for _ in 0..20 {
+            let ready = window
+                .read_with(&vcx, |win, _| !win.ai_panel.catalog.contexts.is_empty())
+                .unwrap();
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            vcx.run_until_parked();
+        }
+
+        let (ctx_id, ctx_path) = window
+            .read_with(&vcx, |win, _| {
+                let c = win
+                    .ai_panel
+                    .catalog
+                    .contexts
+                    .iter()
+                    .find(|c| c.name == "Alpha-Hub")
+                    .expect("Alpha-Hub discovered");
+                (c.id.clone(), c.path.to_string_lossy().into_owned())
+            })
+            .unwrap();
+
+        let now = now_ms();
+        let stale_ts = now.saturating_sub(crate::workspace_sessions::OPEN_SESSION_MAX_AGE_MS + 60_000);
+
+        let (
+            pure_shell_id,
+            stale_agent_tab_id,
+            stale_agent_ws_id,
+            pinned_ws_id,
+            fresh_tab_id,
+            fresh_ws_id,
+        ) =
+            window
+                .update(&mut vcx, |win, window, cx| {
+                    // (a) Initial tab is a pure unpinned unrenamed shell -> mark stale
+                    let pure_shell_id = win.tabs[0].read(cx).id;
+                    win.tabs[0].update(cx, |t, _| {
+                        t.ai_context_id = None;
+                        t.agent_profile = None;
+                        t.pinned = false;
+                        t.custom_title = None;
+                        t.set_last_active_at_ms_for_test(stale_ts);
+                    });
+
+                    // (b) Stale unpinned agent tab -> should archive into History
+                    win.open_ai_context_tab_with_init(
+                        AiContextTabInit {
+                            context_id: ctx_id.clone(),
+                            title: Some("Stale Agent".to_string()),
+                            color: Some(CustomColor::Blue),
+                            command: None,
+                            submit: false,
+                            draft: None,
+                            workspace_session_id: None,
+                            agent_profile: Some(AgentProfile::Claude),
+                            agent_session_id: Some("sess-stale-1".to_string()),
+                            subtopic: None,
+                            pinned: false,
+                            custom_title: Some("Stale Agent".to_string()),
+                        },
+                        &ctx_path,
+                        window,
+                        cx,
+                    );
+                    let stale_agent_tab = win.visible_current_tab(cx).unwrap().clone();
+                    let (stale_agent_tab_id, stale_agent_ws_id) =
+                        stale_agent_tab.update(cx, |t, _| {
+                            t.set_last_active_at_ms_for_test(stale_ts);
+                            (t.id, t.workspace_session_id.clone().unwrap())
+                        });
+
+                    // (c) Stale pinned agent tab -> must stay LIVE in Pinned
+                    win.open_ai_context_tab_with_init(
+                        AiContextTabInit {
+                            context_id: ctx_id.clone(),
+                            title: Some("Pinned Agent".to_string()),
+                            color: Some(CustomColor::Green),
+                            command: None,
+                            submit: false,
+                            draft: None,
+                            workspace_session_id: None,
+                            agent_profile: Some(AgentProfile::Claude),
+                            agent_session_id: Some("sess-pinned-1".to_string()),
+                            subtopic: None,
+                            pinned: true,
+                            custom_title: Some("Pinned Agent".to_string()),
+                        },
+                        &ctx_path,
+                        window,
+                        cx,
+                    );
+                    let pinned_tab = win.visible_current_tab(cx).unwrap().clone();
+                    let pinned_ws_id = pinned_tab.update(cx, |t, _| {
+                        t.set_last_active_at_ms_for_test(stale_ts);
+                        t.workspace_session_id.clone().unwrap()
+                    });
+
+                    // (d) Fresh active agent tab -> must stay LIVE in Open
+                    win.open_ai_context_tab_with_init(
+                        AiContextTabInit {
+                            context_id: ctx_id.clone(),
+                            title: Some("Fresh Agent".to_string()),
+                            color: Some(CustomColor::Purple),
+                            command: None,
+                            submit: false,
+                            draft: None,
+                            workspace_session_id: None,
+                            agent_profile: Some(AgentProfile::Claude),
+                            agent_session_id: Some("sess-fresh-1".to_string()),
+                            subtopic: None,
+                            pinned: false,
+                            custom_title: Some("Fresh Agent".to_string()),
+                        },
+                        &ctx_path,
+                        window,
+                        cx,
+                    );
+                    let (fresh_tab_id, fresh_ws_id) = {
+                        let tab = win.visible_current_tab(cx).unwrap().read(cx);
+                        (tab.id, tab.workspace_session_id.clone().unwrap())
+                    };
+                    // Mark active tab stale too -> archive sweep must skip active tab
+                    win.visible_current_tab(cx)
+                        .unwrap()
+                        .update(cx, |t, _| t.set_last_active_at_ms_for_test(stale_ts));
+
+                    (
+                        pure_shell_id,
+                        stale_agent_tab_id,
+                        stale_agent_ws_id,
+                        pinned_ws_id,
+                        fresh_tab_id,
+                        fresh_ws_id,
+                    )
+                })
+                .unwrap();
+
+        // Register this window in AppState.windows (just like the real app) so
+        // collect_all_live_workspace_session_ids must skip self without double_lease_panic.
+        let self_weak = window.entity(&vcx).expect("window entity").downgrade();
+        vcx.update(|_, cx| {
+            cx.global_mut::<AppState>().windows.push(self_weak);
+        });
+
+        // Trigger 24h auto-archive sweep
+        let archived = window
+            .update(&mut vcx, |win, window, cx| {
+                win.archive_stale_tabs_at(now, window, cx)
+            })
+            .unwrap();
+        assert_eq!(
+            archived, 2,
+            "stale pure shell and stale unpinned agent tab should both be archived"
+        );
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        // Verify is_tab_busy / archive_stale_tabs_at skips stale Working, Waiting, and Error tabs
+        let busy_tab_id = window
+            .update(&mut vcx, |win, window, cx| {
+                win.open_ai_context_tab_with_init(
+                    AiContextTabInit {
+                        context_id: ctx_id.clone(),
+                        title: Some("Busy Probe".to_string()),
+                        color: Some(CustomColor::Blue),
+                        command: None,
+                        submit: false,
+                        draft: None,
+                        workspace_session_id: None,
+                        agent_profile: Some(AgentProfile::Claude),
+                        agent_session_id: Some("sess-busy-probe".to_string()),
+                        subtopic: None,
+                        pinned: false,
+                        custom_title: Some("Busy Probe".to_string()),
+                    },
+                    &ctx_path,
+                    window,
+                    cx,
+                );
+                let busy_tab = win.visible_current_tab(cx).unwrap().clone();
+                let busy_id = busy_tab.update(cx, |t, _| {
+                    t.set_last_active_at_ms_for_test(stale_ts);
+                    t.id
+                });
+                // Switch active back to fresh_tab_id so busy_tab is eligible for sweeping
+                let fresh_idx = win
+                    .tabs
+                    .iter()
+                    .position(|t| t.read(cx).id == fresh_tab_id)
+                    .unwrap();
+                win.select_tab(fresh_idx, window, cx);
+
+                for activity in [
+                    AgentActivity::Working,
+                    AgentActivity::Waiting,
+                    AgentActivity::Error,
+                ] {
+                    busy_tab.update(cx, |t, _| t.activity = activity);
+                    assert!(
+                        win.is_tab_busy(busy_id, cx),
+                        "is_tab_busy must be true for {activity:?}"
+                    );
+                    assert_eq!(
+                        win.archive_stale_tabs_at(now, window, cx),
+                        0,
+                        "archive_stale_tabs_at must skip stale tab with {activity:?}"
+                    );
+                }
+
+                busy_tab.update(cx, |t, _| t.activity = AgentActivity::Idle);
+                assert!(!win.is_tab_busy(busy_id, cx));
+                assert_eq!(
+                    win.archive_stale_tabs_at(now, window, cx),
+                    1,
+                    "archive_stale_tabs_at must archive busy_probe once Idle"
+                );
+                let busy_ws_id = busy_tab.read(cx).workspace_session_id.clone().unwrap();
+                cx.global_mut::<AppState>()
+                    .workspace_sessions
+                    .remove(&busy_ws_id);
+                busy_id
+            })
+            .unwrap();
+        let _ = busy_tab_id;
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        // Mark pinned tab as Working -> verify sidebar-tab-pinned-activity-dot renders
+        window
+            .update(&mut vcx, |win, _, cx| {
+                let pt = win
+                    .tabs
+                    .iter()
+                    .find(|t| t.read(cx).workspace_session_id.as_deref() == Some(&pinned_ws_id))
+                    .expect("pinned tab live")
+                    .clone();
+                pt.update(cx, |t, _| t.activity = AgentActivity::Working);
+                cx.notify();
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+        assert!(
+            vcx.debug_bounds("sidebar-tab-pinned-activity-dot")
+                .is_some(),
+            "sidebar-tab-pinned-activity-dot must render when a pinned tab is Working"
+        );
+
+        window
+            .read_with(&vcx, |win, cx| {
+                let ids: Vec<u64> = win.tabs.iter().map(|t| t.read(cx).id).collect();
+                assert!(!ids.contains(&pure_shell_id), "pure stale shell must close");
+                assert!(
+                    !ids.contains(&stale_agent_tab_id),
+                    "stale unpinned agent tab must archive"
+                );
+                assert!(ids.contains(&fresh_tab_id), "fresh tab must remain open");
+                assert!(
+                    win.tabs
+                        .iter()
+                        .any(|t| t.read(cx).workspace_session_id.as_deref()
+                            == Some(&pinned_ws_id)),
+                    "stale pinned tab must stay live"
+                );
+                let store = &cx.global::<AppState>().workspace_sessions;
+                assert_eq!(
+                    store.sessions.len(),
+                    3,
+                    "pure shell must NOT pollute workspace_sessions (only stale agent, pinned, fresh)"
+                );
+                assert!(store.get(&stale_agent_ws_id).is_some());
+            })
+            .unwrap();
+
+        // Open History tab -> stale agent record is visible; click Pin to promote to Pinned
+        let history_tab_bounds = vcx
+            .debug_bounds("sidebar-tab-history")
+            .expect("sidebar-tab-history bounds");
+        vcx.simulate_click(history_tab_bounds.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        assert!(
+            vcx.debug_bounds(leak(format!("sidebar-saved-{stale_agent_ws_id}")))
+                .is_some(),
+            "stale agent must appear in History tab"
+        );
+
+        let pin_bounds = vcx
+            .debug_bounds(leak(format!("sidebar-saved-pin-{stale_agent_ws_id}")))
+            .expect("history pin button bounds");
+        vcx.simulate_click(pin_bounds.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        vcx.read(|cx| {
+            assert!(
+                cx.global::<AppState>()
+                    .workspace_sessions
+                    .get(&stale_agent_ws_id)
+                    .expect("promoted record kept")
+                    .pinned,
+                "pinning a History record must promote it to Pinned"
+            );
+        });
+
+        // Insert another stale history record and an unpinned dormant Open (<24h) record,
+        // then click Clear History -> only non-pinned History records are removed.
+        let extra_id = "ws-extra-stale-history".to_string();
+        let dormant_open_id = "ws-dormant-open-fresh".to_string();
+        vcx.update(|_, cx| {
+            let store = &mut cx.global_mut::<AppState>().workspace_sessions;
+            store.upsert(WorkspaceSessionRecord {
+                id: extra_id.clone(),
+                context_id: ctx_id.clone(),
+                context_path: ctx_path.clone(),
+                cwd: ctx_path.clone(),
+                title: "Old History Item".to_string(),
+                custom_title: Some("Old History Item".to_string()),
+                color: None,
+                pinned: false,
+                subtopic: None,
+                agent_profile: Some(AgentProfile::Claude),
+                agent_session_id: Some("sess-old-2".to_string()),
+                created_at_ms: stale_ts,
+                last_active_at_ms: stale_ts,
+            });
+            store.upsert(WorkspaceSessionRecord {
+                id: dormant_open_id.clone(),
+                context_id: ctx_id.clone(),
+                context_path: ctx_path.clone(),
+                cwd: ctx_path.clone(),
+                title: "Recent Dormant Open".to_string(),
+                custom_title: Some("Recent Dormant Open".to_string()),
+                color: None,
+                pinned: false,
+                subtopic: None,
+                agent_profile: Some(AgentProfile::Claude),
+                agent_session_id: Some("sess-dormant-open".to_string()),
+                created_at_ms: now.saturating_sub(60_000),
+                last_active_at_ms: now.saturating_sub(60_000),
+            });
+            crate::app_state::notify_all_windows_workspace_sessions(cx);
+        });
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        let clear_bounds = vcx
+            .debug_bounds("sidebar-clear-history")
+            .expect("sidebar-clear-history bounds");
+        vcx.simulate_click(clear_bounds.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+
+        vcx.read(|cx| {
+            let store = &cx.global::<AppState>().workspace_sessions;
+            assert!(
+                store.get(&extra_id).is_none(),
+                "Clear History must remove non-pinned History record"
+            );
+            assert!(
+                store.get(&dormant_open_id).is_some(),
+                "Clear History must preserve unpinned dormant Open (<24h) record"
+            );
+            assert!(
+                store.get(&fresh_ws_id).is_some(),
+                "Clear History must preserve unpinned live record"
+            );
+            assert!(
+                store.get(&stale_agent_ws_id).is_some(),
+                "Clear History must preserve pinned record"
+            );
+            assert!(
+                store.get(&pinned_ws_id).is_some(),
+                "Clear History must preserve live pinned record"
+            );
+        });
 
         let _ = fs::remove_dir_all(&dir);
     }

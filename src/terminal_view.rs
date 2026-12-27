@@ -330,6 +330,7 @@ pub struct TermTab {
     command_started_line: Option<i32>,
     last_pty_output_at: Option<Instant>,
     last_user_input_at: Option<Instant>,
+    pub last_active_at_ms: u64,
     pub pending_command: Option<String>,
     pub pending_command_submit: bool,
     pending_wakeup_gen: u64,
@@ -535,6 +536,7 @@ impl TermTab {
             command_started_line: None,
             last_pty_output_at: None,
             last_user_input_at: None,
+            last_active_at_ms: crate::workspace_sessions::now_ms(),
             pending_command,
             pending_command_submit,
             pending_wakeup_gen: 0,
@@ -567,6 +569,17 @@ impl TermTab {
         tab.recompute_titles(cx);
         tab.start_background_tasks(cx);
         Ok(tab)
+    }
+
+    pub fn touch_activity(&mut self) {
+        self.last_active_at_ms = self
+            .last_active_at_ms
+            .max(crate::workspace_sessions::now_ms());
+    }
+
+    #[cfg(test)]
+    pub fn set_last_active_at_ms_for_test(&mut self, ts: u64) {
+        self.last_active_at_ms = ts;
     }
 
     fn start_background_tasks(&mut self, cx: &mut Context<Self>) {
@@ -708,6 +721,7 @@ impl TermTab {
             if self.pending_command_submit {
                 self.used = true;
                 self.last_user_input_at = Some(Instant::now());
+                self.touch_activity();
                 self.clear_terminal_hook_done();
                 let line = format!("{cmd}\r");
                 self.backend.write_bytes(line.as_bytes());
@@ -757,6 +771,7 @@ impl TermTab {
         if submit {
             self.used = true;
             self.last_user_input_at = Some(Instant::now());
+            self.touch_activity();
             self.clear_terminal_hook_done();
             let line = format!("{command}\r");
             self.backend.write_bytes(line.as_bytes());
@@ -874,6 +889,9 @@ impl TermTab {
                 .is_some_and(|p| self.footer_stats.refresh(p));
         if next != self.activity {
             self.activity = next;
+            if next != AgentActivity::Idle {
+                self.touch_activity();
+            }
             cx.emit(TermTabEvent::StateChanged);
             cx.notify();
         } else if footer_changed {
@@ -1025,6 +1043,7 @@ impl TermTab {
                 .unwrap_or_default();
             if let Some(profile) = AgentProfile::parse(cmd_token) {
                 self.agent_profile = Some(profile);
+                self.touch_activity();
             }
         }
         if next_state != self.session_state {
@@ -1208,6 +1227,7 @@ impl TermTab {
         {
             self.clear_pending_draft();
             self.last_user_input_at = Some(Instant::now());
+            self.touch_activity();
             self.paste_text(&text);
             if self.settings.scroll_on_keystroke {
                 self.backend.scroll_to_bottom();
@@ -1420,6 +1440,7 @@ impl TermTab {
             self.pending_command = None;
             self.clear_pending_draft();
             self.last_user_input_at = Some(Instant::now());
+            self.touch_activity();
             if ks.key == "enter" {
                 self.used = true;
                 self.clear_terminal_hook_done();
@@ -2315,6 +2336,7 @@ impl TermTab {
         self.pending_command = None;
         self.clear_pending_draft();
         self.last_user_input_at = Some(Instant::now());
+        self.touch_activity();
         if self.settings.scroll_on_keystroke {
             self.backend.scroll_to_bottom();
         }
@@ -3463,5 +3485,54 @@ mod tests {
             encode_keystroke_for_os(&mk("up", alt), mode, true),
             Some(b"\x1b[1;3A".to_vec())
         );
+    }
+
+    #[gpui::test]
+    async fn touch_activity_updates_and_never_goes_backwards(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let palettes = crate::palette::load_all_palettes();
+        let scheme = crate::palette::resolve_palette(&palettes, "")
+            .dark
+            .clone();
+        let settings = Settings {
+            shell: "/bin/sh".to_string(),
+            ..Settings::default()
+        };
+        let cmd = vec!["/bin/sh".to_string(), "-c".to_string(), "true".to_string()];
+        let before_init = crate::workspace_sessions::now_ms();
+        let tab = cx.new(|cx| {
+            TermTab::new(
+                9_999_001,
+                settings,
+                scheme,
+                Some(&cmd),
+                None,
+                None,
+                None,
+                cx,
+            )
+            .expect("TermTab::new should succeed")
+        });
+
+        tab.update(cx, |tab, _cx| {
+            assert!(tab.last_active_at_ms >= before_init);
+
+            // Test override can move timestamp backwards, and touch_activity updates it to now.
+            tab.set_last_active_at_ms_for_test(1_000);
+            assert_eq!(tab.last_active_at_ms, 1_000);
+
+            let before_touch = crate::workspace_sessions::now_ms();
+            tab.touch_activity();
+            assert!(tab.last_active_at_ms >= before_touch);
+
+            // touch_activity must not move last_active_at_ms backwards if it is ahead of now.
+            let future_ts = crate::workspace_sessions::now_ms() + 60_000;
+            tab.set_last_active_at_ms_for_test(future_ts);
+            assert_eq!(tab.last_active_at_ms, future_ts);
+            tab.touch_activity();
+            assert_eq!(tab.last_active_at_ms, future_ts);
+
+            tab.closing = true;
+        });
     }
 }
