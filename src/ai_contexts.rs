@@ -1,6 +1,6 @@
 //! Discovery of AI agent contexts, skills and CLI launch commands.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -55,6 +55,43 @@ impl AgentProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RootKind {
+    #[default]
+    Scan,
+    Folder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddRootOutcome {
+    Added,
+    ReEnabled,
+    AlreadyPresent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarRowSpec {
+    Group {
+        id: String,
+        name: String,
+        collapsed: bool,
+        count: usize,
+    },
+    Context {
+        id: String,
+        grouped: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextRoot {
     pub path: String,
@@ -62,6 +99,8 @@ pub struct ContextRoot {
     pub hub_mode: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub kind: RootKind,
 }
 
 fn default_true() -> bool {
@@ -86,20 +125,18 @@ pub struct ContextConfig {
     pub context_colors: BTreeMap<String, String>,
     #[serde(default)]
     pub context_order: Vec<String>,
+    #[serde(default)]
+    pub context_aliases: BTreeMap<String, String>,
+    #[serde(default)]
+    pub context_groups: Vec<ContextGroup>,
+    #[serde(default)]
+    pub context_group_of: BTreeMap<String, String>,
+    pub hidden_contexts: BTreeSet<String>,
 }
 
 impl Default for ContextConfig {
     fn default() -> Self {
-        Self {
-            roots: default_roots(&home_dir()),
-            show_non_hub_folders: false,
-            selected_agent_profile: AgentProfile::Agy,
-            sidebar_open: true,
-            sidebar_width: 280.0,
-            skills_height: default_skills_height(),
-            context_colors: BTreeMap::new(),
-            context_order: Vec::new(),
-        }
+        Self::with_roots(default_roots(&home_dir()))
     }
 }
 
@@ -111,6 +148,7 @@ pub fn default_roots(home: &Path) -> Vec<ContextRoot> {
             path: workspace.to_string_lossy().into_owned(),
             hub_mode: detect_hub_mode(&workspace),
             enabled: true,
+            kind: RootKind::Scan,
         });
     }
     let personal = home.join("Projects").join("Personal");
@@ -119,6 +157,7 @@ pub fn default_roots(home: &Path) -> Vec<ContextRoot> {
             path: personal.to_string_lossy().into_owned(),
             hub_mode: false,
             enabled: roots.is_empty(),
+            kind: RootKind::Scan,
         });
     }
     if roots.is_empty() {
@@ -128,6 +167,7 @@ pub fn default_roots(home: &Path) -> Vec<ContextRoot> {
                 path: projects.to_string_lossy().into_owned(),
                 hub_mode: detect_hub_mode(&projects),
                 enabled: true,
+                kind: RootKind::Scan,
             });
         }
     }
@@ -144,8 +184,12 @@ impl ContextConfig {
     pub fn load() -> Self {
         // Keep test runs hermetic without reading host $HOME or user config.
         let _ = config_dir();
+        Self::with_roots(Vec::new())
+    }
+
+    pub fn with_roots(roots: Vec<ContextRoot>) -> Self {
         Self {
-            roots: Vec::new(),
+            roots,
             show_non_hub_folders: false,
             selected_agent_profile: AgentProfile::Agy,
             sidebar_open: true,
@@ -153,32 +197,19 @@ impl ContextConfig {
             skills_height: default_skills_height(),
             context_colors: BTreeMap::new(),
             context_order: Vec::new(),
+            context_aliases: BTreeMap::new(),
+            context_groups: Vec::new(),
+            context_group_of: BTreeMap::new(),
+            hidden_contexts: BTreeSet::new(),
         }
     }
 
     pub fn load_from(path: &Path, home: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
-            return Self {
-                roots: default_roots(home),
-                show_non_hub_folders: false,
-                selected_agent_profile: AgentProfile::Agy,
-                sidebar_open: true,
-                sidebar_width: 280.0,
-                skills_height: default_skills_height(),
-                context_colors: BTreeMap::new(),
-                context_order: Vec::new(),
-            };
+            return Self::with_roots(default_roots(home));
         };
-        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_else(|_| Self {
-            roots: default_roots(home),
-            show_non_hub_folders: false,
-            selected_agent_profile: AgentProfile::Agy,
-            sidebar_open: true,
-            sidebar_width: 280.0,
-            skills_height: default_skills_height(),
-            context_colors: BTreeMap::new(),
-            context_order: Vec::new(),
-        });
+        let mut cfg: Self =
+            serde_json::from_str(&raw).unwrap_or_else(|_| Self::with_roots(default_roots(home)));
         if cfg.roots.is_empty() {
             cfg.roots = default_roots(home);
         }
@@ -202,6 +233,281 @@ impl ContextConfig {
         self.sidebar_width = self.sidebar_width.clamp(200.0, 520.0);
         self.skills_height = self.skills_height.clamp(110.0, 460.0);
     }
+
+    pub fn add_root_path(&mut self, path: &Path, kind: RootKind) -> AddRootOutcome {
+        let canonical = canonical_or_same(path);
+        let hub_mode = kind == RootKind::Scan && detect_hub_mode(&canonical);
+        if let Some(existing) = self
+            .roots
+            .iter_mut()
+            .find(|r| canonical_or_same(Path::new(&r.path)) == canonical)
+        {
+            if existing.enabled {
+                return AddRootOutcome::AlreadyPresent;
+            }
+            existing.enabled = true;
+            existing.kind = kind;
+            existing.hub_mode = kind == RootKind::Scan && (existing.hub_mode || hub_mode);
+            return AddRootOutcome::ReEnabled;
+        }
+        self.roots.push(ContextRoot {
+            path: canonical.to_string_lossy().into_owned(),
+            hub_mode,
+            enabled: true,
+            kind,
+        });
+        AddRootOutcome::Added
+    }
+
+    pub fn remove_root(&mut self, index: usize) {
+        if index >= self.roots.len() {
+            return;
+        }
+        let removed = self.roots.remove(index);
+        if removed.kind == RootKind::Folder {
+            let id = folder_context_id(Path::new(&removed.path));
+            self.context_aliases.remove(&id);
+            self.context_group_of.remove(&id);
+            self.context_colors.remove(&id);
+            self.context_order.retain(|other| other != &id);
+            self.hidden_contexts.remove(&id);
+        }
+    }
+
+    pub fn effective_group(&self, context_id: &str) -> Option<&str> {
+        self.context_group_of
+            .get(context_id)
+            .filter(|gid| self.context_groups.iter().any(|g| &g.id == *gid))
+            .map(String::as_str)
+    }
+
+    pub fn sibling_ids(&self, ordered_ids: &[String], context_id: &str) -> Vec<String> {
+        let group = self.effective_group(context_id);
+        ordered_ids
+            .iter()
+            .filter(|id| !self.is_hidden(id) && self.effective_group(id) == group)
+            .cloned()
+            .collect()
+    }
+
+    pub fn is_hidden(&self, context_id: &str) -> bool {
+        self.hidden_contexts.contains(context_id)
+    }
+
+    pub fn set_context_hidden(&mut self, context_id: &str, hidden: bool) {
+        if hidden {
+            self.hidden_contexts.insert(context_id.to_string());
+        } else {
+            self.hidden_contexts.remove(context_id);
+        }
+    }
+
+    pub fn drop_context(
+        &mut self,
+        current_ids: &[String],
+        dragged: &str,
+        target: DropTarget,
+    ) -> bool {
+        let Some(from) = current_ids.iter().position(|id| id == dragged) else {
+            return false;
+        };
+        let mut order = current_ids.to_vec();
+        order.remove(from);
+        let (group, at) = match target {
+            DropTarget::Context(target) => {
+                let Some(to) = current_ids.iter().position(|id| id == target) else {
+                    return false;
+                };
+                if from == to {
+                    return false;
+                }
+                let group = self.effective_group(target).map(str::to_string);
+                let same_segment = self.effective_group(dragged) == group.as_deref();
+                let after = drop_lands_after(from, to, same_segment);
+                let at = order.iter().position(|id| id == target).unwrap_or(0);
+                (group, at + usize::from(after))
+            }
+            DropTarget::Group(gid) => {
+                if !self.context_groups.iter().any(|g| g.id == gid) {
+                    return false;
+                }
+                let at = order
+                    .iter()
+                    .rposition(|id| self.effective_group(id) == Some(gid))
+                    .map_or(order.len(), |last| last + 1);
+                (Some(gid.to_string()), at)
+            }
+        };
+        order.insert(at, dragged.to_string());
+        self.assign_context_group(dragged, group.as_deref());
+        self.context_order = order;
+        true
+    }
+
+    pub fn reorder_group(&mut self, group_id: &str, op: ContextOrderOp) {
+        let current: Vec<String> = self.context_groups.iter().map(|g| g.id.clone()).collect();
+        let next = reorder_context_ids(&current, group_id, op);
+        self.context_groups
+            .sort_by_key(|g| next.iter().position(|id| id == &g.id));
+    }
+
+    pub fn move_group_before(&mut self, dragged: &str, target: &str) {
+        if dragged == target || !self.context_groups.iter().any(|g| g.id == target) {
+            return;
+        }
+        let Some(from) = self.context_groups.iter().position(|g| g.id == dragged) else {
+            return;
+        };
+        let group = self.context_groups.remove(from);
+        let at = self
+            .context_groups
+            .iter()
+            .position(|g| g.id == target)
+            .unwrap_or(self.context_groups.len());
+        self.context_groups.insert(at, group);
+    }
+
+    pub fn folder_root_index_for(&self, path: &Path) -> Option<usize> {
+        let canonical = canonical_or_same(path);
+        self.roots.iter().position(|r| {
+            r.kind == RootKind::Folder && canonical_or_same(Path::new(&r.path)) == canonical
+        })
+    }
+
+    pub fn set_context_alias(&mut self, id: &str, alias: Option<String>) {
+        match alias.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            Some(alias) => {
+                self.context_aliases
+                    .insert(id.to_string(), alias.to_string());
+            }
+            None => {
+                self.context_aliases.remove(id);
+            }
+        }
+    }
+
+    pub fn create_group(&mut self, name: &str) -> String {
+        let name = name.trim();
+        let base = format!("g-{}", slugify(name));
+        let mut id = base.clone();
+        let mut suffix = 2usize;
+        while self.context_groups.iter().any(|g| g.id == id) {
+            id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        self.context_groups.push(ContextGroup {
+            id: id.clone(),
+            name: name.to_string(),
+            collapsed: false,
+        });
+        id
+    }
+
+    pub fn rename_group(&mut self, id: &str, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(group) = self.context_groups.iter_mut().find(|g| g.id == id) {
+            group.name = name.to_string();
+        }
+    }
+
+    pub fn delete_group(&mut self, id: &str) {
+        self.context_groups.retain(|g| g.id != id);
+        self.context_group_of.retain(|_, gid| gid != id);
+    }
+
+    pub fn assign_context_group(&mut self, context_id: &str, group_id: Option<&str>) {
+        match group_id {
+            Some(gid) if self.context_groups.iter().any(|g| g.id == gid) => {
+                self.context_group_of
+                    .insert(context_id.to_string(), gid.to_string());
+            }
+            Some(_) => {}
+            None => {
+                self.context_group_of.remove(context_id);
+            }
+        }
+    }
+
+    pub fn toggle_group_collapsed(&mut self, id: &str) {
+        if let Some(group) = self.context_groups.iter_mut().find(|g| g.id == id) {
+            group.collapsed = !group.collapsed;
+        }
+    }
+}
+
+fn canonical_or_same(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub fn scan_roots(roots: &[ContextRoot]) -> Vec<ContextRoot> {
+    roots
+        .iter()
+        .filter(|r| r.kind == RootKind::Scan)
+        .cloned()
+        .collect()
+}
+
+pub enum DropTarget<'a> {
+    Context(&'a str),
+    Group(&'a str),
+}
+
+pub fn drop_lands_after(from: usize, target: usize, same_segment: bool) -> bool {
+    same_segment && from < target
+}
+
+pub fn sidebar_rows(
+    ordered_ids: &[String],
+    config: &ContextConfig,
+    searching: bool,
+) -> Vec<SidebarRowSpec> {
+    let visible: Vec<&String> = ordered_ids
+        .iter()
+        .filter(|id| !config.is_hidden(id))
+        .collect();
+    let group_of = |id: &String| {
+        config
+            .context_group_of
+            .get(id)
+            .filter(|gid| config.context_groups.iter().any(|g| &g.id == *gid))
+    };
+    let mut rows = Vec::new();
+    for group in &config.context_groups {
+        let members: Vec<&String> = visible
+            .iter()
+            .copied()
+            .filter(|id| group_of(id) == Some(&group.id))
+            .collect();
+        if searching && members.is_empty() {
+            continue;
+        }
+        let collapsed = group.collapsed && !searching;
+        rows.push(SidebarRowSpec::Group {
+            id: group.id.clone(),
+            name: group.name.clone(),
+            collapsed,
+            count: members.len(),
+        });
+        if !collapsed {
+            rows.extend(members.into_iter().map(|id| SidebarRowSpec::Context {
+                id: id.clone(),
+                grouped: true,
+            }));
+        }
+    }
+    rows.extend(
+        visible
+            .into_iter()
+            .filter(|id| group_of(id).is_none())
+            .map(|id| SidebarRowSpec::Context {
+                id: id.clone(),
+                grouped: false,
+            }),
+    );
+    rows
 }
 
 pub fn expand_tilde(raw: &str) -> PathBuf {
@@ -259,6 +565,7 @@ pub fn resolve_effective_roots(
                 path: cli_root.to_string_lossy().into_owned(),
                 hub_mode: detect_hub_mode(cli_root),
                 enabled: true,
+                kind: RootKind::Scan,
             });
         }
     }
@@ -306,6 +613,7 @@ pub struct DiscoveredContext {
     pub root_path: PathBuf,
     pub path: PathBuf,
     pub is_hub: bool,
+    pub is_folder: bool,
     pub color: CustomColor,
     pub git_branch: Option<String>,
     pub context_files: ContextFilePresence,
@@ -319,6 +627,33 @@ pub struct ContextCatalog {
 
 pub fn context_id_for(root_name: &str, context_name: &str) -> String {
     format!("{}:{}", slugify(root_name), slugify(context_name))
+}
+
+pub fn folder_context_id(path: &Path) -> String {
+    let canonical = canonical_or_same(path);
+    let name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("root");
+    let hash = canonical
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+        });
+    format!("folder:{}-{:08x}", slugify(name), hash as u32)
+}
+
+fn unique_context_id(root_name: &str, name: &str, used: &mut HashSet<String>) -> String {
+    let base = context_id_for(root_name, name);
+    let mut id = base.clone();
+    let mut suffix = 2usize;
+    while !used.insert(id.clone()) {
+        id = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    id
 }
 
 fn slugify(raw: &str) -> String {
@@ -481,6 +816,25 @@ pub fn discover_catalog(roots: &[ContextRoot], show_non_hub_folders: bool) -> Co
             .unwrap_or("root")
             .to_string();
 
+        if root.kind == RootKind::Folder {
+            let id = folder_context_id(&root_path);
+            used_ids.insert(id.clone());
+            contexts.push(DiscoveredContext {
+                id,
+                color: deterministic_color(&root_name),
+                git_branch: read_git_branch(&root_path),
+                name: root_name.clone(),
+                root_name,
+                context_files: detect_context_files(&root_path),
+                path: root_path.clone(),
+                root_path,
+                is_hub: false,
+                is_folder: true,
+                sub_repos: Vec::new(),
+            });
+            continue;
+        }
+
         if root.hub_mode {
             let root_files = detect_context_files(&root_path);
             if root_files.any() {
@@ -495,6 +849,7 @@ pub fn discover_catalog(roots: &[ContextRoot], show_non_hub_folders: bool) -> Co
                         root_path: root_path.clone(),
                         path: root_path.clone(),
                         is_hub: true,
+                        is_folder: false,
                         context_files: root_files,
                         sub_repos: Vec::new(),
                     });
@@ -512,13 +867,7 @@ pub fn discover_catalog(roots: &[ContextRoot], show_non_hub_folders: bool) -> Co
                 continue;
             }
 
-            let base_id = context_id_for(&root_name, &name);
-            let mut id = base_id.clone();
-            let mut suffix = 2usize;
-            while !used_ids.insert(id.clone()) {
-                id = format!("{base_id}-{suffix}");
-                suffix += 1;
-            }
+            let id = unique_context_id(&root_name, &name, &mut used_ids);
 
             let sub_repos = discover_sub_repos(&path);
             contexts.push(DiscoveredContext {
@@ -530,11 +879,19 @@ pub fn discover_catalog(roots: &[ContextRoot], show_non_hub_folders: bool) -> Co
                 root_path: root_path.clone(),
                 path,
                 is_hub,
+                is_folder: false,
                 context_files,
                 sub_repos,
             });
         }
     }
+
+    let scanned: HashSet<PathBuf> = contexts
+        .iter()
+        .filter(|c| !c.is_folder)
+        .map(|c| canonical_or_same(&c.path))
+        .collect();
+    contexts.retain(|c| !c.is_folder || !scanned.contains(&canonical_or_same(&c.path)));
 
     ContextCatalog { contexts }
 }
@@ -544,15 +901,26 @@ pub enum ContextOrderOp {
     Up,
     Down,
     ToTop,
+    ToBottom,
 }
 
 pub fn apply_context_preferences(catalog: &mut ContextCatalog, config: &ContextConfig) {
     for ctx in &mut catalog.contexts {
+        let base_name = ctx
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| ctx.name.clone(), str::to_string);
         ctx.color = config
             .context_colors
             .get(&ctx.id)
             .and_then(|name| CustomColor::from_name(name))
-            .unwrap_or_else(|| deterministic_color(&ctx.name));
+            .unwrap_or_else(|| deterministic_color(&base_name));
+        ctx.name = config
+            .context_aliases
+            .get(&ctx.id)
+            .cloned()
+            .unwrap_or(base_name);
     }
 
     if !config.context_order.is_empty() {
@@ -600,8 +968,28 @@ pub fn reorder_context_ids(
                 order.insert(0, item);
             }
         }
+        ContextOrderOp::ToBottom => {
+            let item = order.remove(pos);
+            order.push(item);
+        }
     }
     order
+}
+
+pub fn reorder_among_siblings(
+    current_ids: &[String],
+    siblings: &[String],
+    target_id: &str,
+    op: ContextOrderOp,
+) -> Vec<String> {
+    let mut reordered = reorder_context_ids(siblings, target_id, op).into_iter();
+    current_ids
+        .iter()
+        .map(|id| match siblings.contains(id) {
+            true => reordered.next().unwrap_or_else(|| id.clone()),
+            false => id.clone(),
+        })
+        .collect()
 }
 
 pub fn resolve_cli_context<'a>(
@@ -824,7 +1212,7 @@ pub fn discover_skills_for_context(
     }
 
     for root in roots {
-        if !root.enabled {
+        if !root.enabled || root.kind == RootKind::Folder {
             continue;
         }
         let root_path = Path::new(&root.path);
@@ -958,13 +1346,13 @@ pub fn resolve_skill_target_context(
     if let Some(root_ctx) = catalog
         .contexts
         .iter()
-        .find(|c| c.path == c.root_path)
-        .or_else(|| catalog.contexts.first())
+        .find(|c| !c.is_folder && c.path == c.root_path)
+        .or_else(|| catalog.contexts.iter().find(|c| !c.is_folder))
     {
         return root_ctx.clone();
     }
 
-    if let Some(root) = roots.iter().find(|r| r.enabled) {
+    if let Some(root) = roots.iter().find(|r| r.enabled && r.kind == RootKind::Scan) {
         let root_path = PathBuf::from(&root.path);
         let root_name = root_path
             .file_name()
@@ -981,6 +1369,7 @@ pub fn resolve_skill_target_context(
             root_path: root_path.clone(),
             path: root_path,
             is_hub: root.hub_mode,
+            is_folder: false,
             context_files: ContextFilePresence::default(),
             sub_repos: Vec::new(),
         };
@@ -993,6 +1382,7 @@ pub fn resolve_skill_target_context(
         root_path: fallback_cwd.clone(),
         path: fallback_cwd,
         is_hub: false,
+        is_folder: false,
         color: CustomColor::Blue,
         git_branch: None,
         context_files: ContextFilePresence::default(),
@@ -1323,6 +1713,7 @@ mod tests {
             path: root.to_string_lossy().into_owned(),
             hub_mode: true,
             enabled: true,
+            kind: RootKind::Scan,
         }];
 
         let catalog = discover_catalog(&roots, false);
@@ -1398,6 +1789,7 @@ mod tests {
             path: root.to_string_lossy().into_owned(),
             hub_mode: true,
             enabled: true,
+            kind: RootKind::Scan,
         }];
         let catalog = discover_catalog(&roots, false);
         let infra = resolve_cli_context(&catalog, "Infra-Hub").unwrap();
@@ -1430,6 +1822,7 @@ mod tests {
             root_path: PathBuf::from("/tmp/Workspace"),
             path: PathBuf::from("/tmp/Workspace/DevOps-Hub"),
             is_hub: true,
+            is_folder: false,
             color: CustomColor::Blue,
             git_branch: None,
             context_files: ContextFilePresence::default(),
@@ -1565,6 +1958,7 @@ mod tests {
             path: root.to_string_lossy().into_owned(),
             hub_mode: true,
             enabled: true,
+            kind: RootKind::Scan,
         }];
         let catalog = discover_catalog(&roots, false);
         assert_eq!(filter_contexts(&catalog.contexts, "").len(), 2);
@@ -1591,6 +1985,7 @@ mod tests {
             path: root.to_string_lossy().into_owned(),
             hub_mode: true,
             enabled: true,
+            kind: RootKind::Scan,
         }];
         let catalog = discover_catalog(&roots, false);
         assert_eq!(catalog.contexts[0].name, "Workspace");
@@ -1672,6 +2067,7 @@ mod tests {
             path: workspace.to_string_lossy().into_owned(),
             hub_mode: true,
             enabled: true,
+            kind: RootKind::Scan,
         }];
         let catalog = discover_catalog(&roots, false);
         assert!(
@@ -1721,6 +2117,7 @@ mod tests {
             root_path: dir.clone(),
             path: dir.join(name),
             is_hub: true,
+            is_folder: false,
             git_branch: None,
             context_files: ContextFilePresence::default(),
             sub_repos: Vec::new(),
@@ -1755,5 +2152,416 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn folder_root(path: &Path) -> ContextRoot {
+        ContextRoot {
+            path: path.to_string_lossy().into_owned(),
+            hub_mode: false,
+            enabled: true,
+            kind: RootKind::Folder,
+        }
+    }
+
+    fn empty_config() -> ContextConfig {
+        ContextConfig::with_roots(Vec::new())
+    }
+
+    #[test]
+    fn old_config_without_new_fields_loads_with_defaults() {
+        let dir = temp_test_dir("old-config");
+        let path = dir.join("ai_contexts.json");
+        fs::write(
+            &path,
+            r#"{"roots":[{"path":"/tmp/x","hub_mode":true,"enabled":true}],"context_order":["a:b"]}"#,
+        )
+        .unwrap();
+        let cfg = ContextConfig::load_from(&path, &dir);
+        assert_eq!(cfg.roots.len(), 1);
+        assert_eq!(cfg.roots[0].kind, RootKind::Scan);
+        assert_eq!(cfg.context_order, vec!["a:b".to_string()]);
+        assert!(cfg.context_aliases.is_empty());
+        assert!(cfg.context_groups.is_empty());
+        assert!(cfg.context_group_of.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_root_yields_single_context_without_scanning_children() {
+        let dir = temp_test_dir("folder-root");
+        let first = dir.join("a/Stuff");
+        let second = dir.join("b/Stuff");
+        fs::create_dir_all(first.join("Child-Hub/repo/.git")).unwrap();
+        fs::write(first.join("Child-Hub/AGENTS.md"), "x").unwrap();
+        fs::write(first.join("CLAUDE.md"), "x").unwrap();
+        fs::create_dir_all(&second).unwrap();
+
+        let catalog = discover_catalog(&[folder_root(&first), folder_root(&second)], false);
+        assert_eq!(catalog.contexts.len(), 2);
+        let ctx = &catalog.contexts[0];
+        assert_eq!(ctx.id, folder_context_id(&first));
+        assert_eq!(ctx.name, "Stuff");
+        assert_eq!(ctx.path, first);
+        assert_eq!(ctx.root_path, first);
+        assert!(!ctx.is_hub);
+        assert!(ctx.context_files.claude_md);
+        assert!(ctx.sub_repos.is_empty());
+        assert_ne!(catalog.contexts[1].id, ctx.id);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skills_skip_folder_roots() {
+        let dir = temp_test_dir("folder-skills");
+        let skill = dir.join(".claude/skills/demo");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+
+        let mut root = folder_root(&dir);
+        assert!(discover_skills_for_context(None, std::slice::from_ref(&root), &[]).is_empty());
+        root.kind = RootKind::Scan;
+        assert_eq!(discover_skills_for_context(None, &[root], &[]).len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_root_path_dedupes_and_reenables() {
+        let dir = temp_test_dir("add-root");
+        let hub = dir.join("Work");
+        fs::create_dir_all(hub.join("Cloud-Hub")).unwrap();
+        let plain = dir.join("plain");
+        fs::create_dir_all(plain.join("Other-Hub")).unwrap();
+
+        let mut cfg = empty_config();
+        assert_eq!(
+            cfg.add_root_path(&hub, RootKind::Scan),
+            AddRootOutcome::Added
+        );
+        assert!(cfg.roots[0].hub_mode);
+        assert_eq!(
+            cfg.add_root_path(&hub.join("Cloud-Hub/.."), RootKind::Folder),
+            AddRootOutcome::AlreadyPresent
+        );
+        assert_eq!(cfg.roots[0].kind, RootKind::Scan);
+        assert_eq!(cfg.folder_root_index_for(&hub), None);
+
+        cfg.roots[0].enabled = false;
+        assert_eq!(
+            cfg.add_root_path(&hub, RootKind::Scan),
+            AddRootOutcome::ReEnabled
+        );
+        assert!(cfg.roots[0].enabled);
+
+        assert_eq!(
+            cfg.add_root_path(&plain, RootKind::Folder),
+            AddRootOutcome::Added
+        );
+        assert!(!cfg.roots[1].hub_mode);
+        assert_eq!(cfg.roots.len(), 2);
+        assert_eq!(cfg.folder_root_index_for(&plain), Some(1));
+        assert_eq!(
+            scan_roots(&cfg.roots),
+            std::slice::from_ref(&cfg.roots[0]).to_vec()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn groups_create_rename_delete_assign_roundtrip() {
+        let dir = temp_test_dir("groups");
+        let path = dir.join("ai_contexts.json");
+        let mut cfg = ContextConfig::with_roots(vec![folder_root(&dir)]);
+
+        let a = cfg.create_group(" My Work ");
+        let b = cfg.create_group("My Work");
+        assert_eq!(a, "g-my-work");
+        assert_eq!(b, "g-my-work-2");
+        assert_eq!(cfg.context_groups[0].name, "My Work");
+
+        cfg.rename_group(&a, " Clients ");
+        cfg.rename_group(&a, "   ");
+        cfg.assign_context_group("r:one", Some(&a));
+        cfg.assign_context_group("r:two", Some(&b));
+        cfg.assign_context_group("r:one", Some("g-missing"));
+        cfg.toggle_group_collapsed(&a);
+        cfg.set_context_alias("r:one", Some("  Uno ".into()));
+        cfg.save_to(&path).unwrap();
+
+        let mut loaded = ContextConfig::load_from(&path, &dir);
+        assert_eq!(loaded, cfg);
+        assert_eq!(loaded.context_groups[0].name, "Clients");
+        assert!(loaded.context_groups[0].collapsed);
+        assert_eq!(loaded.context_group_of.get("r:one"), Some(&a));
+        assert_eq!(loaded.context_aliases.get("r:one").unwrap(), "Uno");
+
+        loaded.delete_group(&a);
+        assert_eq!(loaded.context_groups.len(), 1);
+        assert!(!loaded.context_group_of.contains_key("r:one"));
+        assert_eq!(loaded.context_group_of.get("r:two"), Some(&b));
+        loaded.assign_context_group("r:two", None);
+        assert!(loaded.context_group_of.is_empty());
+        loaded.set_context_alias("r:one", Some("  ".into()));
+        assert!(loaded.context_aliases.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_applies_in_preferences_and_keeps_color() {
+        let dir = temp_test_dir("alias");
+        let folder = dir.join("original");
+        fs::create_dir_all(&folder).unwrap();
+        let mut catalog = discover_catalog(&[folder_root(&folder)], false);
+        let id = catalog.contexts[0].id.clone();
+        let color = catalog.contexts[0].color;
+
+        let mut cfg = empty_config();
+        cfg.set_context_alias(&id, Some("Renamed".into()));
+        apply_context_preferences(&mut catalog, &cfg);
+        apply_context_preferences(&mut catalog, &cfg);
+        assert_eq!(catalog.contexts[0].name, "Renamed");
+        assert_eq!(catalog.contexts[0].color, color);
+
+        cfg.set_context_alias(&id, None);
+        apply_context_preferences(&mut catalog, &cfg);
+        assert_eq!(catalog.contexts[0].name, "original");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidebar_rows_orders_groups_collapsed_and_search() {
+        let mut cfg = empty_config();
+        let first = cfg.create_group("First");
+        let second = cfg.create_group("Second");
+        let empty = cfg.create_group("Empty");
+        cfg.assign_context_group("c", Some(&first));
+        cfg.assign_context_group("a", Some(&second));
+        cfg.assign_context_group("d", Some(&first));
+        cfg.assign_context_group("stale", Some(&first));
+        cfg.context_group_of.insert("b".into(), "g-gone".into());
+        cfg.toggle_group_collapsed(&second);
+        let ids: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+
+        let group = |id: &str, name: &str, collapsed, count| SidebarRowSpec::Group {
+            id: id.to_string(),
+            name: name.to_string(),
+            collapsed,
+            count,
+        };
+        let row = |id: &str, grouped| SidebarRowSpec::Context {
+            id: id.to_string(),
+            grouped,
+        };
+
+        assert_eq!(
+            sidebar_rows(&ids, &cfg, false),
+            vec![
+                group(&first, "First", false, 2),
+                row("c", true),
+                row("d", true),
+                group(&second, "Second", true, 1),
+                group(&empty, "Empty", false, 0),
+                row("b", false),
+            ]
+        );
+        assert_eq!(
+            sidebar_rows(&ids, &cfg, true),
+            vec![
+                group(&first, "First", false, 2),
+                row("c", true),
+                row("d", true),
+                group(&second, "Second", false, 1),
+                row("a", true),
+                row("b", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn folder_ids_are_stable_and_removal_purges_preferences() {
+        let dir = temp_test_dir("folder-ids");
+        let (a, b) = (dir.join("a/Notes"), dir.join("b/Notes"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let mut cfg = ContextConfig {
+            roots: Vec::new(),
+            ..ContextConfig::default()
+        };
+        cfg.add_root_path(&a, RootKind::Folder);
+        cfg.add_root_path(&b, RootKind::Folder);
+        let (id_a, id_b) = (folder_context_id(&a), folder_context_id(&b));
+        assert_ne!(id_a, id_b);
+        cfg.set_context_alias(&id_a, Some("A".into()));
+        cfg.context_colors.insert(id_a.clone(), "blue".into());
+        cfg.context_order = vec![id_a.clone(), id_b.clone()];
+        let gid = cfg.create_group("Work");
+        cfg.assign_context_group(&id_a, Some(&gid));
+
+        cfg.remove_root(0);
+
+        assert!(cfg.context_aliases.is_empty());
+        assert!(cfg.context_colors.is_empty());
+        assert!(cfg.context_group_of.is_empty());
+        assert_eq!(cfg.context_order, vec![id_b.clone()]);
+        assert_eq!(discover_catalog(&cfg.roots, false).contexts[0].id, id_b);
+    }
+
+    #[test]
+    fn folder_matching_a_scanned_context_is_not_duplicated_and_is_no_skill_fallback() {
+        let dir = temp_test_dir("folder-dedupe");
+        let scan = dir.join("scan");
+        let child = scan.join("child");
+        let lone = dir.join("lone");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&lone).unwrap();
+        let mut cfg = ContextConfig {
+            roots: Vec::new(),
+            ..ContextConfig::default()
+        };
+        cfg.add_root_path(&lone, RootKind::Folder);
+        cfg.add_root_path(&child, RootKind::Folder);
+        cfg.add_root_path(&scan, RootKind::Scan);
+        let catalog = discover_catalog(&cfg.roots, false);
+        assert_eq!(catalog.contexts.len(), 2);
+        assert!(catalog.contexts[0].is_folder);
+        assert!(!catalog.contexts[1].is_folder);
+
+        let skill = DiscoveredSkill {
+            name: "s".into(),
+            description: String::new(),
+            scope: SkillScope::Global,
+            skill_md_path: dir.join("elsewhere/SKILL.md"),
+        };
+        let target = resolve_skill_target_context(None, &skill, &catalog, &cfg.roots, dir.clone());
+        assert!(!target.is_folder);
+    }
+
+    #[test]
+    fn reorder_stays_inside_the_group_segment() {
+        let ids: Vec<String> = ["a", "g1", "b", "g2"].map(String::from).to_vec();
+        let mut cfg = ContextConfig::default();
+        let gid = cfg.create_group("Work");
+        cfg.assign_context_group("g1", Some(&gid));
+        cfg.assign_context_group("g2", Some(&gid));
+
+        let siblings = cfg.sibling_ids(&ids, "g2");
+        assert_eq!(
+            reorder_among_siblings(&ids, &siblings, "g2", ContextOrderOp::ToTop),
+            ["a", "g2", "b", "g1"]
+        );
+        let siblings = cfg.sibling_ids(&ids, "a");
+        assert_eq!(
+            reorder_among_siblings(&ids, &siblings, "a", ContextOrderOp::Down),
+            ["b", "g1", "a", "g2"]
+        );
+    }
+
+    fn ids(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn row_ids(rows: &[SidebarRowSpec]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                SidebarRowSpec::Group { id, count, .. } => format!("{id}({count})"),
+                SidebarRowSpec::Context { id, .. } => id.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hidden_contexts_leave_rows_counts_and_siblings_until_shown() {
+        let all = ids(&["a", "b", "c"]);
+        let mut cfg = ContextConfig::default();
+        let gid = cfg.create_group("Work");
+        cfg.assign_context_group("a", Some(&gid));
+        cfg.assign_context_group("b", Some(&gid));
+        cfg.set_context_hidden("a", true);
+        cfg.set_context_hidden("c", true);
+
+        assert_eq!(
+            row_ids(&sidebar_rows(&all, &cfg, false)),
+            ["g-work(1)", "b"]
+        );
+        assert_eq!(cfg.sibling_ids(&all, "b"), ["b"]);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let loaded: ContextConfig = serde_json::from_str(&json).unwrap();
+        assert!(loaded.is_hidden("a"));
+
+        cfg.set_context_hidden("a", false);
+        assert_eq!(cfg.sibling_ids(&all, "b"), ["a", "b"]);
+    }
+
+    #[test]
+    fn removing_a_folder_root_forgets_that_it_was_hidden() {
+        let dir = temp_test_dir("folder-hidden");
+        let mut cfg = ContextConfig {
+            roots: Vec::new(),
+            ..ContextConfig::default()
+        };
+        cfg.add_root_path(&dir, RootKind::Folder);
+        cfg.set_context_hidden(&folder_context_id(&dir), true);
+        cfg.remove_root(0);
+        assert!(cfg.hidden_contexts.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_a_context_places_it_and_adopts_the_target_segment() {
+        let all = ids(&["a", "b", "c", "d"]);
+        let mut cfg = ContextConfig::default();
+        let gid = cfg.create_group("Work");
+        cfg.assign_context_group("c", Some(&gid));
+
+        assert!(cfg.drop_context(&all, "d", DropTarget::Context("a")));
+        assert_eq!(cfg.context_order, ["d", "a", "b", "c"]);
+        assert!(cfg.drop_context(&all, "a", DropTarget::Context("d")));
+        assert_eq!(cfg.context_order, ["b", "c", "d", "a"]);
+
+        assert!(cfg.drop_context(&all, "a", DropTarget::Context("c")));
+        assert_eq!(cfg.context_order, ["b", "a", "c", "d"]);
+        assert_eq!(cfg.effective_group("a"), Some(gid.as_str()));
+
+        assert!(cfg.drop_context(&all, "c", DropTarget::Context("b")));
+        assert_eq!(cfg.effective_group("c"), None);
+
+        assert!(!cfg.drop_context(&all, "a", DropTarget::Context("a")));
+        assert!(!cfg.drop_context(&all, "a", DropTarget::Group("missing")));
+    }
+
+    #[test]
+    fn dropping_on_a_group_header_appends_to_that_group() {
+        let all = ids(&["a", "b", "c", "d"]);
+        let mut cfg = ContextConfig::default();
+        let gid = cfg.create_group("Work");
+        cfg.assign_context_group("b", Some(&gid));
+
+        assert!(cfg.drop_context(&all, "d", DropTarget::Group(&gid)));
+        assert_eq!(cfg.context_order, ["a", "b", "d", "c"]);
+        assert_eq!(cfg.effective_group("d"), Some(gid.as_str()));
+    }
+
+    #[test]
+    fn groups_reorder_by_menu_and_by_drop() {
+        let mut cfg = ContextConfig::default();
+        let (a, b, c) = (
+            cfg.create_group("a"),
+            cfg.create_group("b"),
+            cfg.create_group("c"),
+        );
+        let order = |cfg: &ContextConfig| -> Vec<String> {
+            cfg.context_groups.iter().map(|g| g.id.clone()).collect()
+        };
+        cfg.reorder_group(&c, ContextOrderOp::ToTop);
+        assert_eq!(order(&cfg), [c.clone(), a.clone(), b.clone()]);
+        cfg.reorder_group(&c, ContextOrderOp::Down);
+        assert_eq!(order(&cfg), [a.clone(), c.clone(), b.clone()]);
+        cfg.reorder_group(&b, ContextOrderOp::Up);
+        assert_eq!(order(&cfg), [a.clone(), b.clone(), c.clone()]);
+        cfg.reorder_group(&a, ContextOrderOp::ToBottom);
+        assert_eq!(order(&cfg), [b.clone(), c.clone(), a.clone()]);
+        cfg.move_group_before(&a, &b);
+        assert_eq!(order(&cfg), [a.clone(), b.clone(), c.clone()]);
+        cfg.move_group_before(&a, &c);
+        assert_eq!(order(&cfg), [b, a, c]);
     }
 }

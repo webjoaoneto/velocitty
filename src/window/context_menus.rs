@@ -19,7 +19,15 @@ impl TermWindow {
         let vp = window.viewport_size();
         let menu_w = 232.0f32;
         let est_h = match &menu.target {
-            ContextMenuTarget::Hub { .. } => 360.0f32,
+            ContextMenuTarget::Hub { .. } => {
+                500.0
+                    + 26.0
+                        * cx.global::<AppState>()
+                            .ai_context_config
+                            .context_groups
+                            .len() as f32
+            }
+            ContextMenuTarget::Group { .. } => 180.0f32,
             ContextMenuTarget::Session { .. } => 420.0f32,
             ContextMenuTarget::SavedSession { .. } => 340.0f32,
             ContextMenuTarget::Skill { .. } => 240.0f32,
@@ -44,6 +52,9 @@ impl TermWindow {
             ContextMenuTarget::Skill { skill } => {
                 self.build_skill_context_menu(skill, bg, fg, muted, border, hover_bg, cx)
             }
+            ContextMenuTarget::Group { group_id } => {
+                self.build_group_context_menu(group_id, border, fg, muted, hover_bg, danger, cx)
+            }
         };
 
         anchored()
@@ -52,6 +63,8 @@ impl TermWindow {
                 div()
                     .id("window-context-menu")
                     .w(px(menu_w))
+                    .max_h((vp.height - px(16.0)).max(px(120.0)))
+                    .overflow_y_scroll()
                     .p_1()
                     .rounded_lg()
                     .bg(bg)
@@ -62,7 +75,7 @@ impl TermWindow {
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .child(body),
+                    .child(div().flex_shrink_0().child(body)),
             )
             .into_any_element()
     }
@@ -108,6 +121,121 @@ impl TermWindow {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn build_group_context_menu(
+        &self,
+        group_id: &str,
+        border: gpui::Hsla,
+        fg: gpui::Hsla,
+        muted: gpui::Hsla,
+        hover_bg: gpui::Hsla,
+        danger: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let groups = &cx.global::<AppState>().ai_context_config.context_groups;
+        let pos = groups.iter().position(|g| g.id == group_id).unwrap_or(0);
+        let can_up = pos > 0;
+        let can_down = pos + 1 < groups.len();
+        let id_rename = group_id.to_string();
+        let id_delete = group_id.to_string();
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .children(
+                [
+                    (
+                        "ctx-menu-group-top",
+                        "⇡",
+                        tr("Move to Top"),
+                        ContextOrderOp::ToTop,
+                        can_up,
+                    ),
+                    (
+                        "ctx-menu-group-up",
+                        "↑",
+                        tr("Move Up"),
+                        ContextOrderOp::Up,
+                        can_up,
+                    ),
+                    (
+                        "ctx-menu-group-down",
+                        "↓",
+                        tr("Move Down"),
+                        ContextOrderOp::Down,
+                        can_down,
+                    ),
+                    (
+                        "ctx-menu-group-bottom",
+                        "⇣",
+                        tr("Move to Bottom"),
+                        ContextOrderOp::ToBottom,
+                        can_down,
+                    ),
+                ]
+                .map(|(id, icon, label, op, enabled)| {
+                    let group_id = group_id.to_string();
+                    Self::context_menu_row(
+                        id.into(),
+                        format!("{icon} {label}"),
+                        None,
+                        enabled,
+                        false,
+                        fg,
+                        muted,
+                        hover_bg,
+                        danger,
+                    )
+                    .when(enabled, |d| {
+                        d.on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.update_context_config(cx, |cfg| cfg.reorder_group(&group_id, op));
+                        }))
+                    })
+                }),
+            )
+            .child(div().h(px(1.0)).my_1().bg(border))
+            .child(
+                Self::context_menu_row(
+                    "ctx-menu-group-rename".into(),
+                    tr("Rename…"),
+                    None,
+                    true,
+                    false,
+                    fg,
+                    muted,
+                    hover_bg,
+                    danger,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.context_menu = None;
+                    this.open_name_prompt(
+                        NamePromptKind::RenameGroup(id_rename.clone()),
+                        window,
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                Self::context_menu_row(
+                    "ctx-menu-group-delete".into(),
+                    tr("Delete Group"),
+                    None,
+                    true,
+                    true,
+                    fg,
+                    muted,
+                    hover_bg,
+                    danger,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.update_context_config(cx, |cfg| cfg.delete_group(&id_delete));
+                })),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_hub_context_menu(
         &self,
         context_id: &str,
@@ -134,9 +262,20 @@ impl TermWindow {
                 .into_any_element();
         };
         let ctx = self.ai_panel.catalog.contexts[ctx_pos].clone();
-        let total_ctx = self.ai_panel.catalog.contexts.len();
-        let can_up = ctx_pos > 0;
-        let can_down = ctx_pos + 1 < total_ctx;
+        let all_ids: Vec<String> = self
+            .ai_panel
+            .catalog
+            .contexts
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        let siblings = cx
+            .global::<AppState>()
+            .ai_context_config
+            .sibling_ids(&all_ids, context_id);
+        let sibling_pos = siblings.iter().position(|id| id == context_id).unwrap_or(0);
+        let can_up = sibling_pos > 0;
+        let can_down = sibling_pos + 1 < siblings.len();
         let open_count = self
             .tabs
             .iter()
@@ -145,7 +284,52 @@ impl TermWindow {
         let selected_agent = self.ai_panel.selected_agent;
         let cfg = &cx.global::<AppState>().ai_context_config;
         let has_custom = cfg.context_colors.contains_key(context_id)
-            || cfg.context_order.iter().any(|id| id == context_id);
+            || cfg.context_order.iter().any(|id| id == context_id)
+            || cfg.context_aliases.contains_key(context_id);
+        let groups: Vec<(String, String)> = cfg
+            .context_groups
+            .iter()
+            .map(|g| (g.id.clone(), g.name.clone()))
+            .collect();
+        let current_group = cfg
+            .context_group_of
+            .get(context_id)
+            .filter(|gid| groups.iter().any(|(id, _)| id == *gid))
+            .cloned();
+        let is_folder_root = ctx.is_folder;
+        let id_rename = ctx.id.clone();
+        let id_hide = ctx.id.clone();
+        let id_new_group = ctx.id.clone();
+        let id_ungroup = ctx.id.clone();
+        let path_remove = ctx.path.clone();
+        let group_rows: Vec<_> = groups
+            .into_iter()
+            .map(|(gid, name)| {
+                let context_id = context_id.to_string();
+                let label = if current_group.as_deref() == Some(gid.as_str()) {
+                    format!("✓ {name}")
+                } else {
+                    name
+                };
+                Self::context_menu_row(
+                    format!("ctx-menu-hub-group-{gid}").into(),
+                    label,
+                    None,
+                    true,
+                    false,
+                    fg,
+                    muted,
+                    hover_bg,
+                    danger,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.update_context_config(cx, |cfg| {
+                        cfg.assign_context_group(&context_id, Some(&gid))
+                    });
+                }))
+            })
+            .collect();
 
         let id_agent = ctx.clone();
         let id_shell = ctx.clone();
@@ -290,7 +474,7 @@ impl TermWindow {
             .child(
                 Self::context_menu_row(
                     "ctx-menu-hub-top".into(),
-                    "⇡ Move to Top",
+                    format!("⇡ {}", tr("Move to Top")),
                     None,
                     can_up,
                     false,
@@ -309,7 +493,7 @@ impl TermWindow {
             .child(
                 Self::context_menu_row(
                     "ctx-menu-hub-up".into(),
-                    "↑ Move Up",
+                    format!("↑ {}", tr("Move Up")),
                     None,
                     can_up,
                     false,
@@ -328,7 +512,7 @@ impl TermWindow {
             .child(
                 Self::context_menu_row(
                     "ctx-menu-hub-down".into(),
-                    "↓ Move Down",
+                    format!("↓ {}", tr("Move Down")),
                     None,
                     can_down,
                     false,
@@ -360,6 +544,117 @@ impl TermWindow {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.context_menu = None;
                         this.reset_context_customization(&id_reset, cx);
+                    })),
+                )
+            })
+            .child(div().h(px(1.0)).my_1().bg(border))
+            .child(
+                Self::context_menu_row(
+                    "ctx-menu-hub-rename".into(),
+                    tr("Rename…"),
+                    None,
+                    true,
+                    false,
+                    fg,
+                    muted,
+                    hover_bg,
+                    danger,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.context_menu = None;
+                    this.open_name_prompt(
+                        NamePromptKind::RenameContext(id_rename.clone()),
+                        window,
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                Self::context_menu_row(
+                    "ctx-menu-hub-hide".into(),
+                    tr("Hide"),
+                    None,
+                    true,
+                    false,
+                    fg,
+                    muted,
+                    hover_bg,
+                    danger,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.hide_context(&id_hide, cx);
+                })),
+            )
+            .child(
+                div()
+                    .px_2p5()
+                    .pt_1()
+                    .text_size(px(10.0))
+                    .text_color(muted)
+                    .child(tr("Move to Group")),
+            )
+            .children(group_rows)
+            .child(
+                Self::context_menu_row(
+                    "ctx-menu-hub-new-group".into(),
+                    tr("New Group…"),
+                    None,
+                    true,
+                    false,
+                    fg,
+                    muted,
+                    hover_bg,
+                    danger,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.context_menu = None;
+                    this.open_name_prompt(
+                        NamePromptKind::NewGroup {
+                            assign: Some(id_new_group.clone()),
+                        },
+                        window,
+                        cx,
+                    );
+                })),
+            )
+            .when(current_group.is_some(), |d| {
+                d.child(
+                    Self::context_menu_row(
+                        "ctx-menu-hub-ungroup".into(),
+                        tr("Remove from Group"),
+                        None,
+                        true,
+                        false,
+                        fg,
+                        muted,
+                        hover_bg,
+                        danger,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.update_context_config(cx, |cfg| {
+                            cfg.assign_context_group(&id_ungroup, None)
+                        });
+                    })),
+                )
+            })
+            .when(is_folder_root, |d| {
+                d.child(
+                    Self::context_menu_row(
+                        "ctx-menu-hub-remove-folder".into(),
+                        tr("Remove Folder"),
+                        None,
+                        true,
+                        true,
+                        fg,
+                        muted,
+                        hover_bg,
+                        danger,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.remove_folder_root(&path_remove, cx);
                     })),
                 )
             })

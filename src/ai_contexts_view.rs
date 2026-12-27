@@ -1,30 +1,83 @@
 //! Sidebar panel listing AI contexts, sessions and skills.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    ClipboardItem, Context, CursorStyle, KeyDownEvent, MouseButton, SharedString, Window, div,
-    prelude::*, px, svg,
+    ClipboardItem, Context, CursorStyle, FocusHandle, KeyDownEvent, MouseButton, PathPromptOptions,
+    Pixels, Point, SharedString, Window, div, prelude::*, px, svg,
 };
 
 use crate::ai_contexts::{
-    AgentProfile, AvailableAgents, ContextCatalog, ContextFileKind, ContextOrderOp, ContextRoot,
-    CreateContextRequest, DiscoveredContext, DiscoveredSkill, LaunchSpec, SkillScope, TriggerMode,
-    apply_context_preferences, build_agent_bare_command, build_launch_spec, create_context,
-    default_global_skill_roots, detect_available_agents, detect_hub_mode, deterministic_color,
-    discover_catalog, discover_skills_for_context, expand_tilde, filter_contexts, filter_skills,
-    read_context_file, reorder_context_ids, resolve_cli_context, resolve_skill_target_context,
-    scaffold_or_write_context_file, validate_context_name,
+    AddRootOutcome, AgentProfile, AvailableAgents, ContextCatalog, ContextConfig, ContextFileKind,
+    ContextOrderOp, CreateContextRequest, DiscoveredContext, DiscoveredSkill, DropTarget,
+    LaunchSpec, RootKind, SidebarRowSpec, SkillScope, TriggerMode, apply_context_preferences,
+    build_agent_bare_command, build_launch_spec, create_context, default_global_skill_roots,
+    detect_available_agents, deterministic_color, discover_catalog, discover_skills_for_context,
+    drop_lands_after, expand_tilde, filter_contexts, filter_skills, read_context_file,
+    reorder_among_siblings, resolve_cli_context, resolve_skill_target_context,
+    scaffold_or_write_context_file, scan_roots, sidebar_rows, validate_context_name,
 };
 use crate::app_state::AppState;
 use crate::config::home_dir;
+use crate::i18n::tr;
 use crate::palette::{CustomColor, PaletteScheme, RgbColor};
 use crate::shell::format_with_tilde;
 use crate::terminal_view::{AgentActivity, AiContextTabInit};
 use crate::text_input::TextInput;
 use crate::window::{ContextMenuTarget, ResizeDrag, TermWindow};
 use crate::workspace_sessions::{WorkspaceSessionRecord, normalize_subtopic};
+
+#[derive(Clone)]
+struct DraggedContext {
+    id: String,
+    name: String,
+    index: usize,
+    group: Option<String>,
+}
+
+#[derive(Clone)]
+struct DraggedGroup {
+    id: String,
+    name: String,
+}
+
+struct DragLabel {
+    name: String,
+    offset: gpui::Point<Pixels>,
+    fg: gpui::Hsla,
+    bg: gpui::Hsla,
+}
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().pl(self.offset.x).pt(self.offset.y).child(
+            div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(self.bg)
+                .border_1()
+                .border_color(self.fg.opacity(0.3))
+                .shadow_lg()
+                .text_xs()
+                .text_color(self.fg)
+                .child(self.name.clone()),
+        )
+    }
+}
+
+pub enum NamePromptKind {
+    RenameContext(String),
+    NewGroup { assign: Option<String> },
+    RenameGroup(String),
+}
+
+pub struct NamePromptState {
+    pub kind: NamePromptKind,
+    pub input: gpui::Entity<TextInput>,
+    pub name: String,
+}
 
 pub struct NewContextModalState {
     pub root_index: usize,
@@ -89,10 +142,13 @@ pub struct AiContextsPanelState {
     pub context_search: gpui::Entity<TextInput>,
     pub search_query: String,
     pub roots_popover_open: bool,
+    pub add_menu: Option<Point<Pixels>>,
+    pub add_menu_focus: FocusHandle,
     pub new_root_input: gpui::Entity<TextInput>,
     pub new_root_text: String,
     pub new_root_hub_mode: bool,
     pub new_context_modal: Option<NewContextModalState>,
+    pub name_prompt: Option<NamePromptState>,
     pub skill_launcher: Option<SkillLauncherState>,
     pub doc_drawer: Option<DocDrawerState>,
     pub pending_cli_context: Option<String>,
@@ -204,10 +260,13 @@ impl AiContextsPanelState {
             context_search,
             search_query: String::new(),
             roots_popover_open: false,
+            add_menu: None,
+            add_menu_focus: cx.focus_handle(),
             new_root_input,
             new_root_text: String::new(),
             new_root_hub_mode: false,
             new_context_modal: None,
+            name_prompt: None,
             skill_launcher: None,
             doc_drawer: None,
             pending_cli_context: cli_context,
@@ -230,6 +289,12 @@ impl AiContextsPanelState {
                 cx.notify();
             });
         }
+        if let Some(prompt) = &self.name_prompt {
+            prompt.input.update(cx, |input, cx| {
+                apply_input_scheme(input, scheme);
+                cx.notify();
+            });
+        }
         if let Some(launcher) = &self.skill_launcher {
             launcher.search_input.update(cx, |input, cx| {
                 apply_input_scheme(input, scheme);
@@ -245,7 +310,9 @@ impl AiContextsPanelState {
 
     pub fn has_blocking_overlay(&self) -> bool {
         self.roots_popover_open
+            || self.add_menu.is_some()
             || self.new_context_modal.is_some()
+            || self.name_prompt.is_some()
             || self.skill_launcher.is_some()
             || self.doc_drawer.is_some()
     }
@@ -363,8 +430,10 @@ impl TermWindow {
     pub fn focus_context_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.view_mode = crate::window::ViewMode::Terminal;
         self.ai_panel.sidebar_open = true;
+        self.ai_panel.add_menu = None;
         self.ai_panel.roots_popover_open = false;
         self.ai_panel.skill_launcher = None;
+        self.ai_panel.name_prompt = None;
         let focus = self.ai_panel.context_search.read(cx).focus_handle.clone();
         focus.focus(window, cx);
         cx.notify();
@@ -378,8 +447,10 @@ impl TermWindow {
             return;
         }
         self.view_mode = crate::window::ViewMode::Terminal;
+        self.ai_panel.add_menu = None;
         self.ai_panel.roots_popover_open = false;
         self.ai_panel.new_context_modal = None;
+        self.ai_panel.name_prompt = None;
         self.ai_panel.doc_drawer = None;
         self.menu_open = false;
         self.customize = None;
@@ -689,7 +760,11 @@ impl TermWindow {
             .iter()
             .map(|c| c.id.clone())
             .collect();
-        let next_order = reorder_context_ids(&current_ids, context_id, op);
+        let siblings = cx
+            .global::<AppState>()
+            .ai_context_config
+            .sibling_ids(&current_ids, context_id);
+        let next_order = reorder_among_siblings(&current_ids, &siblings, context_id, op);
         {
             let cfg = &mut cx.global_mut::<AppState>().ai_context_config;
             cfg.context_order = next_order;
@@ -704,9 +779,11 @@ impl TermWindow {
             let cfg = &mut cx.global_mut::<AppState>().ai_context_config;
             cfg.context_colors.remove(context_id);
             cfg.context_order.retain(|id| id != context_id);
+            cfg.set_context_alias(context_id, None);
             cfg.save();
         }
         self.start_ai_catalog_scan(cx);
+        crate::app_state::notify_all_windows_ai_contexts(cx);
     }
 
     pub fn close_all_tabs_in_context(
@@ -865,9 +942,11 @@ impl TermWindow {
     }
 
     pub fn open_new_context_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_panel.add_menu = None;
         self.ai_panel.roots_popover_open = false;
         self.ai_panel.skill_launcher = None;
         self.ai_panel.doc_drawer = None;
+        self.ai_panel.name_prompt = None;
         let weak = cx.weak_entity();
         let scheme = &self.scheme;
         let name_input = cx.new(|cx| {
@@ -924,7 +1003,7 @@ impl TermWindow {
     }
 
     fn revalidate_new_context_modal(&mut self, raw_name: &str, cx: &mut Context<Self>) {
-        let (roots, _) = cx.global::<AppState>().effective_ai_roots();
+        let roots = scan_roots(&cx.global::<AppState>().effective_ai_roots().0);
         let Some(modal) = &mut self.ai_panel.new_context_modal else {
             return;
         };
@@ -938,7 +1017,7 @@ impl TermWindow {
     }
 
     pub fn submit_new_context_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (roots, _) = cx.global::<AppState>().effective_ai_roots();
+        let roots = scan_roots(&cx.global::<AppState>().effective_ai_roots().0);
         let Some(modal) = self.ai_panel.new_context_modal.as_ref() else {
             return;
         };
@@ -991,39 +1070,203 @@ impl TermWindow {
         .detach();
     }
 
+    pub fn update_context_config(
+        &mut self,
+        cx: &mut Context<Self>,
+        mutate: impl FnOnce(&mut ContextConfig),
+    ) {
+        let cfg = &mut cx.global_mut::<AppState>().ai_context_config;
+        mutate(cfg);
+        cfg.save();
+        self.refresh_context_preferences(cx);
+        crate::app_state::notify_all_windows_ai_preferences(cx);
+    }
+
+    pub fn refresh_context_preferences(&mut self, cx: &mut Context<Self>) {
+        apply_context_preferences(
+            &mut self.ai_panel.catalog,
+            &cx.global::<AppState>().ai_context_config,
+        );
+        cx.notify();
+    }
+
+    fn catalog_ids(&self) -> Vec<String> {
+        self.ai_panel
+            .catalog
+            .contexts
+            .iter()
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    pub fn hide_context(&mut self, context_id: &str, cx: &mut Context<Self>) {
+        if self.ai_panel.selected_context_id.as_deref() == Some(context_id) {
+            self.ai_panel.selected_context_id = None;
+        }
+        self.update_context_config(cx, |cfg| cfg.set_context_hidden(context_id, true));
+    }
+
+    pub fn drop_context(&mut self, dragged: &str, target: DropTarget, cx: &mut Context<Self>) {
+        let ids = self.catalog_ids();
+        self.update_context_config(cx, |cfg| {
+            cfg.drop_context(&ids, dragged, target);
+        });
+    }
+
+    pub fn remove_folder_root(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let cfg = &mut cx.global_mut::<AppState>().ai_context_config;
+        let Some(index) = cfg.folder_root_index_for(path) else {
+            return;
+        };
+        cfg.remove_root(index);
+        cfg.save();
+        self.on_ai_contexts_updated(cx);
+        crate::app_state::notify_all_windows_ai_contexts(cx);
+        cx.notify();
+    }
+
+    pub fn open_name_prompt(
+        &mut self,
+        kind: NamePromptKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = match &kind {
+            NamePromptKind::RenameContext(id) => self
+                .ai_panel
+                .catalog
+                .contexts
+                .iter()
+                .find(|c| &c.id == id)
+                .map(|c| c.name.clone()),
+            NamePromptKind::RenameGroup(gid) => cx
+                .global::<AppState>()
+                .ai_context_config
+                .context_groups
+                .iter()
+                .find(|g| &g.id == gid)
+                .map(|g| g.name.clone()),
+            NamePromptKind::NewGroup { .. } => None,
+        }
+        .unwrap_or_default();
+        self.ai_panel.add_menu = None;
+        self.ai_panel.roots_popover_open = false;
+        self.ai_panel.skill_launcher = None;
+        self.ai_panel.doc_drawer = None;
+        self.ai_panel.new_context_modal = None;
+
+        let weak = cx.weak_entity();
+        let scheme = &self.scheme;
+        let placeholder = match &kind {
+            NamePromptKind::RenameContext(_) => "",
+            _ => tr("Group name"),
+        };
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(placeholder, cx);
+            apply_input_scheme(&mut input, scheme);
+            input.set_text(initial.clone(), cx);
+            input
+                .on_change({
+                    let weak = weak.clone();
+                    move |text, _, cx| {
+                        let text = text.to_string();
+                        let _ = weak.update(cx, |this, _| {
+                            if let Some(prompt) = &mut this.ai_panel.name_prompt {
+                                prompt.name = text;
+                            }
+                        });
+                    }
+                })
+                .on_submit({
+                    let weak = weak.clone();
+                    move |text, _, window, cx| {
+                        let text = text.to_string();
+                        let weak = weak.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if let Some(prompt) = &mut this.ai_panel.name_prompt {
+                                    prompt.name = text;
+                                }
+                                this.submit_name_prompt(window, cx);
+                            });
+                        });
+                    }
+                })
+                .on_escape({
+                    let weak = weak.clone();
+                    move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.close_name_prompt(window, cx);
+                        });
+                    }
+                })
+        });
+        let focus = input.read(cx).focus_handle.clone();
+        self.ai_panel.name_prompt = Some(NamePromptState {
+            kind,
+            input,
+            name: initial,
+        });
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_name_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_panel.name_prompt = None;
+        self.focus_active_terminal(window, cx);
+        cx.notify();
+    }
+
+    fn submit_name_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .ai_panel
+            .name_prompt
+            .as_ref()
+            .map(|p| p.name.trim().to_string())
+            .filter(|n| !n.is_empty())
+        else {
+            return;
+        };
+        let Some(prompt) = self.ai_panel.name_prompt.take() else {
+            return;
+        };
+        match prompt.kind {
+            NamePromptKind::RenameContext(id) => {
+                let unchanged = self
+                    .ai_panel
+                    .catalog
+                    .contexts
+                    .iter()
+                    .any(|c| c.id == id && c.name == name);
+                if !unchanged {
+                    self.update_context_config(cx, |cfg| cfg.set_context_alias(&id, Some(name)));
+                }
+            }
+            NamePromptKind::NewGroup { assign } => {
+                self.update_context_config(cx, |cfg| {
+                    let gid = cfg.create_group(&name);
+                    if let Some(context_id) = assign {
+                        cfg.assign_context_group(&context_id, Some(&gid));
+                    }
+                });
+            }
+            NamePromptKind::RenameGroup(gid) => {
+                self.update_context_config(cx, |cfg| cfg.rename_group(&gid, &name));
+            }
+        }
+        self.focus_active_terminal(window, cx);
+        cx.notify();
+    }
+
     pub fn add_ai_context_root(&mut self, cx: &mut Context<Self>) {
         let raw = self.ai_panel.new_root_text.trim().to_string();
         if raw.is_empty() {
             return;
         }
-        let expanded = expand_tilde(&raw);
-        if !expanded.is_dir() {
-            self.ai_panel.notice = Some(format!("Folder not found: {}", expanded.display()));
-            cx.notify();
+        let hub_mode = self.ai_panel.new_root_hub_mode;
+        if !self.add_root(expand_tilde(&raw), RootKind::Scan, hub_mode, cx) {
             return;
         }
-        let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
-        let path_str = canonical.to_string_lossy().into_owned();
-        let hub_mode = self.ai_panel.new_root_hub_mode || detect_hub_mode(&canonical);
-        {
-            let cfg = &mut cx.global_mut::<AppState>().ai_context_config;
-            if let Some(existing) = cfg.roots.iter_mut().find(|r| {
-                std::fs::canonicalize(Path::new(&r.path)).unwrap_or_else(|_| PathBuf::from(&r.path))
-                    == canonical
-            }) {
-                existing.enabled = true;
-                existing.hub_mode |= hub_mode;
-                cfg.save();
-            } else {
-                cfg.roots.push(ContextRoot {
-                    path: path_str,
-                    hub_mode,
-                    enabled: true,
-                });
-                cfg.save();
-            }
-        }
-        self.ai_panel.notice = None;
         self.ai_panel.new_root_text.clear();
         let input = self.ai_panel.new_root_input.clone();
         cx.defer(move |cx| {
@@ -1031,8 +1274,80 @@ impl TermWindow {
                 input.set_text("", cx);
             });
         });
+        cx.notify();
+    }
+
+    pub fn add_ai_root_path(&mut self, path: PathBuf, kind: RootKind, cx: &mut Context<Self>) {
+        self.add_root(path, kind, false, cx);
+    }
+
+    fn add_root(
+        &mut self,
+        path: PathBuf,
+        kind: RootKind,
+        force_hub: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !path.is_dir() {
+            self.ai_panel.notice = Some(format!("{}: {}", tr("Folder not found"), path.display()));
+            cx.notify();
+            return false;
+        }
+        let cfg = &mut cx.global_mut::<AppState>().ai_context_config;
+        let outcome = cfg.add_root_path(&path, kind);
+        if force_hub && kind == RootKind::Scan {
+            let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+            if let Some(root) = cfg.roots.iter_mut().find(|r| {
+                std::fs::canonicalize(&r.path).unwrap_or_else(|_| PathBuf::from(&r.path))
+                    == canonical
+            }) && root.kind == RootKind::Scan
+            {
+                root.hub_mode = true;
+            }
+        }
+        cfg.save();
+        self.ai_panel.notice =
+            (outcome == AddRootOutcome::AlreadyPresent).then(|| tr("Already added").to_string());
         self.on_ai_contexts_updated(cx);
         crate::app_state::notify_all_windows_ai_contexts(cx);
+        cx.notify();
+        true
+    }
+
+    pub fn pick_ai_root_folder(
+        &mut self,
+        kind: RootKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_panel.add_menu = None;
+        self.focus_active_terminal(window, cx);
+        let prompt = match kind {
+            RootKind::Scan => tr("Add Context Root"),
+            RootKind::Folder => tr("Add Folder"),
+        };
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = picked.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        this.add_ai_root_path(path, kind, cx);
+                    }
+                }
+                Ok(Err(err)) => {
+                    this.ai_panel.notice = Some(err.to_string());
+                    cx.notify();
+                }
+                _ => {}
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1090,6 +1405,10 @@ impl TermWindow {
         }
 
         if event.keystroke.key == "escape" {
+            if self.ai_panel.name_prompt.is_some() {
+                self.close_name_prompt(window, cx);
+                return true;
+            }
             if self.ai_panel.doc_drawer.is_some() {
                 self.ai_panel.doc_drawer = None;
                 self.focus_active_terminal(window, cx);
@@ -1098,6 +1417,12 @@ impl TermWindow {
             }
             if self.ai_panel.new_context_modal.is_some() {
                 self.ai_panel.new_context_modal = None;
+                self.focus_active_terminal(window, cx);
+                cx.notify();
+                return true;
+            }
+            if self.ai_panel.add_menu.is_some() {
+                self.ai_panel.add_menu = None;
                 self.focus_active_terminal(window, cx);
                 cx.notify();
                 return true;
@@ -1237,10 +1562,31 @@ impl TermWindow {
                 .collect()
         };
 
+        let contexts_by_id: HashMap<&str, &DiscoveredContext> = filtered_contexts
+            .iter()
+            .map(|c| (c.id.as_str(), *c))
+            .collect();
+        let catalog_index: HashMap<&str, usize> = self
+            .ai_panel
+            .catalog
+            .contexts
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id.as_str(), i))
+            .collect();
+        let filtered_ids: Vec<String> = filtered_contexts.iter().map(|c| c.id.clone()).collect();
+        let rows = sidebar_rows(
+            &filtered_ids,
+            &cx.global::<AppState>().ai_context_config,
+            !q_lower.is_empty(),
+        );
+
+        let hidden = &cx.global::<AppState>().ai_context_config.hidden_contexts;
         let mut general_sessions: Vec<SidebarSessionItem> = all_sessions
             .iter()
             .filter(|s| {
-                s.context_id.is_none() && (q_lower.is_empty() || matches_live_session(s, &q_lower))
+                s.context_id.as_ref().is_none_or(|id| hidden.contains(id))
+                    && (q_lower.is_empty() || matches_live_session(s, &q_lower))
             })
             .cloned()
             .collect();
@@ -1356,6 +1702,33 @@ impl TermWindow {
                             )
                             .child(
                                 div().flex().items_center().gap_1().child(
+                                    div()
+                                        .id("sidebar-add-btn")
+                                        .debug_selector(|| "sidebar-add-btn".to_string())
+                                        .w(px(24.0))
+                                        .h(px(22.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(fg.opacity(0.08))
+                                        .hover(|s| s.bg(fg.opacity(0.16)))
+                                        .child(
+                                            svg()
+                                                .path("icons/plus.svg")
+                                                .size(px(12.0))
+                                                .text_color(fg),
+                                        )
+                                        .on_click(cx.listener(
+                                            |this, event: &gpui::ClickEvent, window, cx| {
+                                                this.ai_panel.roots_popover_open = false;
+                                                this.ai_panel.add_menu = Some(event.position());
+                                                this.ai_panel.add_menu_focus.focus(window, cx);
+                                                cx.notify();
+                                            },
+                                        )),
+                                ).child(
                                     div()
                                         .id("sidebar-rescan-btn")
                                         .w(px(24.0))
@@ -1804,7 +2177,130 @@ impl TermWindow {
                                 }),
                         )
                     })
-                    .children(filtered_contexts.into_iter().map(|ctx| {
+                    .children(rows.into_iter().map(|row| {
+                        let (ctx, grouped) = match row {
+                            SidebarRowSpec::Group {
+                                id,
+                                name,
+                                collapsed,
+                                count,
+                            } => {
+                                let selector = format!("ctx-group-{id}");
+                                let toggle_id = id.clone();
+                                let dragged = DraggedGroup {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                };
+                                let drop_id = id.clone();
+                                let drop_group_id = id.clone();
+                                return div()
+                                    .id(SharedString::from(selector.clone()))
+                                    .border_t_2()
+                                    .border_color(gpui::transparent_black())
+                                    .on_drag(dragged, move |dragged, offset, _, cx| {
+                                        let name = dragged.name.clone();
+                                        cx.new(|_| DragLabel {
+                                            name,
+                                            offset,
+                                            fg,
+                                            bg: card_bg,
+                                        })
+                                    })
+                                    .drag_over::<DraggedGroup>(move |style, _, _, _| {
+                                        style.border_color(fg)
+                                    })
+                                    .drag_over::<DraggedContext>(move |style, _, _, _| {
+                                        style.bg(fg.opacity(0.18))
+                                    })
+                                    .on_drop(cx.listener(
+                                        move |this, dragged: &DraggedGroup, _, cx| {
+                                            this.update_context_config(cx, |cfg| {
+                                                cfg.move_group_before(&dragged.id, &drop_id)
+                                            });
+                                        },
+                                    ))
+                                    .on_drop(cx.listener(
+                                        move |this, dragged: &DraggedContext, _, cx| {
+                                            this.drop_context(
+                                                &dragged.id,
+                                                DropTarget::Group(&drop_group_id),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .debug_selector(move || selector.clone())
+                                    .px_1p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(fg.opacity(0.08)))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .w(px(12.0))
+                                            .text_center()
+                                            .text_size(px(10.0))
+                                            .text_color(muted)
+                                            .child(if collapsed { "▸" } else { "▾" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(fg)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(muted)
+                                            .child(format!("{count}")),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.update_context_config(cx, |cfg| {
+                                            cfg.toggle_group_collapsed(&toggle_id)
+                                        });
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(
+                                            move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_context_menu(
+                                                    ContextMenuTarget::Group {
+                                                        group_id: id.clone(),
+                                                    },
+                                                    ev.position,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    )
+                                    .into_any_element();
+                            }
+                            SidebarRowSpec::Context { id, grouped } => {
+                                (contexts_by_id[id.as_str()], grouped)
+                            }
+                        };
+                        let index = catalog_index[ctx.id.as_str()];
+                        let group = cx
+                            .global::<AppState>()
+                            .ai_context_config
+                            .effective_group(&ctx.id)
+                            .map(str::to_string);
+                        let dragged = DraggedContext {
+                            id: ctx.id.clone(),
+                            name: ctx.name.clone(),
+                            index,
+                            group: group.clone(),
+                        };
+                        let drop_id = ctx.id.clone();
+                        let over_id = ctx.id.clone();
                         let ctx_cloned = ctx.clone();
                         let ctx_shell = ctx.clone();
                         let ctx_id = ctx.id.clone();
@@ -1871,8 +2367,22 @@ impl TermWindow {
                             Vec::new()
                         };
 
-                        div()
+                        let card = div()
                             .id(SharedString::from(format!("ctx-card-{}", ctx.id)))
+                            .drag_over::<DraggedContext>(move |style, dragged, _, _| {
+                                if dragged.id == over_id {
+                                    return style;
+                                }
+                                let style = style.border_color(fg);
+                                if drop_lands_after(dragged.index, index, dragged.group == group) {
+                                    style.border_b_2()
+                                } else {
+                                    style.border_t_2()
+                                }
+                            })
+                            .on_drop(cx.listener(move |this, dragged: &DraggedContext, _, cx| {
+                                this.drop_context(&dragged.id, DropTarget::Context(&drop_id), cx);
+                            }))
                             .rounded_sm()
                             .bg(if is_selected {
                                 card_bg
@@ -1890,6 +2400,19 @@ impl TermWindow {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("ctx-row-{}", ctx.id)))
+                                    .debug_selector({
+                                        let id = ctx.id.clone();
+                                        move || format!("ctx-row-{id}")
+                                    })
+                                    .on_drag(dragged, move |dragged, offset, _, cx| {
+                                        let name = dragged.name.clone();
+                                        cx.new(|_| DragLabel {
+                                            name,
+                                            offset,
+                                            fg,
+                                            bg: card_bg,
+                                        })
+                                    })
                                     .px_1p5()
                                     .py_1()
                                     .rounded_sm()
@@ -2264,7 +2787,12 @@ impl TermWindow {
                                             }
                                         })),
                                 )
-                            })
+                            });
+                        if grouped {
+                            div().pl_3().child(card).into_any_element()
+                        } else {
+                            card.into_any_element()
+                        }
                     })),
             )
             // Collapsible SKILLS Section (resizable vertically + grouped in folders: Projeto / Shared-Hub / Globais)
@@ -2606,7 +3134,7 @@ impl TermWindow {
                             .hover(|s| s.bg(fg.opacity(0.16)))
                             .text_xs()
                             .text_color(fg)
-                            .child("Roots")
+                            .child(tr("Manage Roots"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.ai_panel.roots_popover_open =
                                     !this.ai_panel.roots_popover_open;
@@ -3447,10 +3975,93 @@ impl TermWindow {
         let accent = self.scheme.remote;
         let accent_hsla = accent.to_hsla();
 
+        if let Some(anchor) = self.ai_panel.add_menu {
+            let row = |id: &'static str, label: &'static str| {
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_string())
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(fg.opacity(0.1)))
+                    .text_xs()
+                    .text_color(fg)
+                    .child(label)
+            };
+            out.push(
+                div()
+                    .id("add-menu-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.ai_panel.add_menu = None;
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("add-menu")
+                            .track_focus(&self.ai_panel.add_menu_focus)
+                            .absolute()
+                            .top(anchor.y + px(14.0))
+                            .left((anchor.x - px(100.0)).max(px(8.0)))
+                            .w(px(200.0))
+                            .p_1p5()
+                            .rounded_lg()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(row("add-menu-root", tr("New Context Root…")).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.pick_ai_root_folder(RootKind::Scan, window, cx);
+                                }),
+                            ))
+                            .child(
+                                row("add-menu-folder", tr("Add Folder…")).on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.pick_ai_root_folder(RootKind::Folder, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                row("add-menu-group", tr("New Group…")).on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.open_name_prompt(
+                                            NamePromptKind::NewGroup { assign: None },
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         if self.ai_panel.roots_popover_open {
             let (roots, show_non_hub) = {
                 let cfg = &cx.global::<AppState>().ai_context_config;
                 (cfg.roots.clone(), cfg.show_non_hub_folders)
+            };
+            let hidden_list: Vec<(String, String)> = {
+                let cfg = &cx.global::<AppState>().ai_context_config;
+                self.ai_panel
+                    .catalog
+                    .contexts
+                    .iter()
+                    .filter(|c| cfg.is_hidden(&c.id))
+                    .map(|c| (c.id.clone(), c.name.clone()))
+                    .collect()
             };
             out.push(
                 div()
@@ -3537,7 +4148,17 @@ impl TermWindow {
                                         }
                                     })),
                             )
-                            .child(
+                            .child(if r.kind == RootKind::Folder {
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(fg.opacity(0.08))
+                                    .text_size(px(10.0))
+                                    .text_color(muted)
+                                    .child(tr("Folder"))
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .id(("root-hubmode", idx))
                                     .px_1p5()
@@ -3556,8 +4177,9 @@ impl TermWindow {
                                             cfg.save();
                                             crate::app_state::notify_all_windows_ai_contexts(cx);
                                         }
-                                    })),
-                            )
+                                    }))
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .id(("root-remove", idx))
@@ -3570,13 +4192,76 @@ impl TermWindow {
                                         let cfg =
                                             &mut cx.global_mut::<AppState>().ai_context_config;
                                         if idx < cfg.roots.len() {
-                                            cfg.roots.remove(idx);
+                                            cfg.remove_root(idx);
                                             cfg.save();
                                             crate::app_state::notify_all_windows_ai_contexts(cx);
                                         }
                                     })),
                             )
                     }))
+                    .when(!hidden_list.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(fg)
+                                .child(format!(
+                                    "{} ({})",
+                                    tr("Hidden contexts"),
+                                    hidden_list.len()
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("hidden-contexts")
+                                .max_h(px(140.0))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(hidden_list.into_iter().map(|(id, name)| {
+                                    let selector = format!("hidden-show-{id}");
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(card.opacity(0.65))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(selector.clone()))
+                                                .debug_selector(move || selector.clone())
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .bg(fg.opacity(0.08))
+                                                .hover(|s| s.bg(fg.opacity(0.16)))
+                                                .text_size(px(10.0))
+                                                .text_color(fg)
+                                                .child(tr("Show"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.update_context_config(cx, |cfg| {
+                                                        cfg.set_context_hidden(&id, false)
+                                                    });
+                                                })),
+                                        )
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -3821,8 +4506,86 @@ impl TermWindow {
             );
         }
 
+        if let Some(prompt) = &self.ai_panel.name_prompt {
+            let title = match prompt.kind {
+                NamePromptKind::RenameContext(_) => tr("Rename…"),
+                NamePromptKind::NewGroup { .. } => tr("New Group…"),
+                NamePromptKind::RenameGroup(_) => tr("Rename Group…"),
+            };
+            let button = |id: &'static str, label: &'static str| {
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_string())
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(fg.opacity(0.08))
+                    .hover(|s| s.bg(fg.opacity(0.16)))
+                    .text_xs()
+                    .text_color(fg)
+                    .child(label)
+            };
+            out.push(
+                div()
+                    .id("name-prompt-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(gpui::black().opacity(0.45))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.close_name_prompt(window, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("name-prompt")
+                            .debug_selector(|| "name-prompt".to_string())
+                            .w(px(340.0))
+                            .p_4()
+                            .rounded_lg()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(fg)
+                                    .child(title),
+                            )
+                            .child(prompt.input.clone())
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(button("name-prompt-cancel", tr("Cancel")).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.close_name_prompt(window, cx)
+                                        }),
+                                    ))
+                                    .child(button("name-prompt-save", tr("Save")).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.submit_name_prompt(window, cx)
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         if let Some(modal) = &self.ai_panel.new_context_modal {
-            let (roots, _) = cx.global::<AppState>().effective_ai_roots();
+            let roots = scan_roots(&cx.global::<AppState>().effective_ai_roots().0);
             let valid = modal.error.is_none();
             let init_git = modal.init_git;
             let create_agents = modal.create_agents_md;
@@ -4254,6 +5017,7 @@ fn group_sessions_by_subtopic(
 #[cfg(test)]
 mod e2e_tests {
     use super::*;
+    use crate::ai_contexts::ContextRoot;
     use crate::app_state::{AppState, register_keybindings};
     use gpui::VisualTestContext;
     use std::fs;
@@ -4319,6 +5083,7 @@ mod e2e_tests {
                 path: root.to_string_lossy().into_owned(),
                 hub_mode: true,
                 enabled: true,
+                kind: RootKind::Scan,
             }];
             state.ai_context_config.selected_agent_profile = AgentProfile::Agy;
             state.ai_context_config.sidebar_open = true;
@@ -5074,6 +5839,7 @@ mod e2e_tests {
                 path: root.to_string_lossy().into_owned(),
                 hub_mode: true,
                 enabled: true,
+                kind: RootKind::Scan,
             }];
             state.ai_context_config.sidebar_open = true;
             state.custom_tabs.entries.clear();
@@ -5365,6 +6131,215 @@ mod e2e_tests {
                         .any(|c| c.name == "Backend-Hub"),
                     "catalog must rescan and discover hubs under the newly added root"
                 );
+            })
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn context_group_header_renders_and_collapse_hides_members(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let dir = temp_e2e_dir("context-group");
+        let folder = dir.join("Notes");
+        fs::create_dir_all(&folder).unwrap();
+
+        cx.update(|cx| {
+            let mut state = AppState::new();
+            state.settings.shell = "/bin/sh".to_string();
+            state.ai_context_config.roots.clear();
+            state.ai_context_config.context_groups.clear();
+            state.ai_context_config.context_group_of.clear();
+            state.ai_context_config.sidebar_open = true;
+            state.custom_tabs.entries.clear();
+            cx.set_global(state);
+            register_keybindings(cx);
+        });
+
+        let window = cx.add_window(|window, cx| {
+            let mut win = TermWindow::new(1, window, cx);
+            win.open_initial_tab(
+                None,
+                Some(dir.to_string_lossy().into_owned()),
+                None,
+                window,
+                cx,
+            );
+            win
+        });
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        window
+            .update(&mut vcx, |win, _, cx| {
+                win.add_ai_root_path(folder.clone(), RootKind::Folder, cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+
+        let context_id = window
+            .update(&mut vcx, |win, _, cx| {
+                let id = win.ai_panel.catalog.contexts[0].id.clone();
+                win.update_context_config(cx, |cfg| {
+                    let gid = cfg.create_group("Work");
+                    cfg.assign_context_group(&id, Some(&gid));
+                });
+                id
+            })
+            .unwrap();
+        vcx.run_until_parked();
+
+        let row: &'static str = Box::leak(format!("ctx-row-{context_id}").into_boxed_str());
+        assert!(vcx.debug_bounds(row).is_some());
+        let header = vcx.debug_bounds("ctx-group-g-work").expect("group header");
+        vcx.simulate_click(header.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("ctx-group-g-work").is_some());
+        assert!(vcx.debug_bounds(row).is_none());
+    }
+
+    #[gpui::test]
+    async fn contexts_can_be_dragged_hidden_and_shown_again(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = temp_e2e_dir("drag-hide");
+        let folders = [dir.join("Alpha"), dir.join("Beta")];
+        for folder in &folders {
+            fs::create_dir_all(folder).unwrap();
+        }
+
+        cx.update(|cx| {
+            let mut state = AppState::new();
+            state.settings.shell = "/bin/sh".to_string();
+            state.ai_context_config = ContextConfig {
+                roots: Vec::new(),
+                sidebar_open: true,
+                ..ContextConfig::default()
+            };
+            state.custom_tabs.entries.clear();
+            cx.set_global(state);
+            register_keybindings(cx);
+        });
+
+        let window = cx.add_window(|window, cx| {
+            let mut win = TermWindow::new(1, window, cx);
+            win.open_initial_tab(
+                None,
+                Some(dir.to_string_lossy().into_owned()),
+                None,
+                window,
+                cx,
+            );
+            win
+        });
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        window
+            .update(&mut vcx, |win, _, cx| {
+                for folder in &folders {
+                    win.add_ai_root_path(folder.clone(), RootKind::Folder, cx);
+                }
+            })
+            .unwrap();
+        vcx.run_until_parked();
+
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let [alpha, beta] = folders.map(|f| crate::ai_contexts::folder_context_id(&f));
+        let alpha_row = leak(format!("ctx-row-{alpha}"));
+        let beta_row = leak(format!("ctx-row-{beta}"));
+
+        let from = vcx.debug_bounds(beta_row).expect("beta row").center();
+        let to = vcx.debug_bounds(alpha_row).expect("alpha row").center();
+        let none = gpui::Modifiers::none();
+        vcx.simulate_mouse_down(from, gpui::MouseButton::Left, none);
+        vcx.simulate_mouse_move(to, gpui::MouseButton::Left, none);
+        vcx.simulate_mouse_up(to, gpui::MouseButton::Left, none);
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds(beta_row).unwrap().origin.y
+                < vcx.debug_bounds(alpha_row).unwrap().origin.y
+        );
+
+        window
+            .update(&mut vcx, |win, _, cx| win.hide_context(&alpha, cx))
+            .unwrap();
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds(alpha_row).is_none());
+
+        window
+            .update(&mut vcx, |win, _, cx| {
+                win.ai_panel.roots_popover_open = true;
+                cx.notify();
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        let show = vcx
+            .debug_bounds(leak(format!("hidden-show-{alpha}")))
+            .expect("show action");
+        vcx.simulate_click(show.center(), none);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds(alpha_row).is_some());
+    }
+
+    #[gpui::test]
+    async fn add_folder_root_appears_as_single_context(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = temp_e2e_dir("add-folder-root");
+        let folder = dir.join("Notes");
+        fs::create_dir_all(folder.join("sub-a")).unwrap();
+        fs::create_dir_all(folder.join("sub-b")).unwrap();
+        fs::write(folder.join("sub-a").join("CLAUDE.md"), "a").unwrap();
+        let canonical = fs::canonicalize(&folder).unwrap();
+
+        cx.update(|cx| {
+            let mut state = AppState::new();
+            state.settings.shell = "/bin/sh".to_string();
+            state.ai_context_config.roots.clear();
+            state.ai_context_config.sidebar_open = true;
+            state.custom_tabs.entries.clear();
+            cx.set_global(state);
+            register_keybindings(cx);
+        });
+
+        let window = cx.add_window(|window, cx| {
+            let mut win = TermWindow::new(1, window, cx);
+            win.open_initial_tab(
+                None,
+                Some(dir.to_string_lossy().into_owned()),
+                None,
+                window,
+                cx,
+            );
+            win
+        });
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        let add = vcx.debug_bounds("sidebar-add-btn").expect("add button");
+        vcx.simulate_click(add.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("add-menu-root").is_some());
+        assert!(vcx.debug_bounds("add-menu-folder").is_some());
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+
+        window
+            .update(&mut vcx, |win, _, cx| {
+                assert!(win.ai_panel.add_menu.is_none());
+                win.add_ai_root_path(folder.clone(), RootKind::Folder, cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+
+        window
+            .read_with(&vcx, |win, _| {
+                let contexts = &win.ai_panel.catalog.contexts;
+                assert_eq!(contexts.len(), 1);
+                assert_eq!(contexts[0].name, "Notes");
+                assert_eq!(contexts[0].path, canonical);
             })
             .unwrap();
 

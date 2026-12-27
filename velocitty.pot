@@ -517,3 +517,78 @@ msgstr ""
 #: velocitty/window.py:610
 msgid "Close Window?"
 msgstr ""
+
+msgid "Manage Roots"
+msgstr ""
+
+msgid "New Context Root…"
+msgstr ""
+
+msgid "Add Folder…"
+msgstr ""
+
+msgid "Add Context Root"
+msgstr ""
+
+msgid "Add Folder"
+msgstr ""
+
+msgid "Folder"
+msgstr ""
+
+msgid "Rename…"
+msgstr ""
+
+msgid "Rename Group…"
+msgstr ""
+
+msgid "New Group…"
+msgstr ""
+
+msgid "Group name"
+msgstr ""
+
+msgid "Move to Group"
+msgstr ""
+
+msgid "Remove from Group"
+msgstr ""
+
+msgid "Delete Group"
+msgstr ""
+
+msgid "Remove Folder"
+msgstr ""
+
+msgid "Cancel"
+msgstr ""
+
+msgid "Save"
+msgstr ""
+
+msgid "Already added"
+msgstr ""
+
+msgid "Folder not found"
+msgstr ""
+
+msgid "Hide"
+msgstr ""
+
+msgid "Show"
+msgstr ""
+
+msgid "Hidden contexts"
+msgstr ""
+
+msgid "Move to Top"
+msgstr ""
+
+msgid "Move Up"
+msgstr ""
+
+msgid "Move Down"
+msgstr ""
+
+msgid "Move to Bottom"
+msgstr ""

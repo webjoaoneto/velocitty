@@ -11,10 +11,10 @@ use gpui::{
 };
 
 use crate::ai_contexts::{
-    ContextOrderOp, DiscoveredContext, DiscoveredSkill, TriggerMode, build_agent_bare_command,
-    discover_catalog, resolve_cli_context,
+    ContextOrderOp, DiscoveredContext, DiscoveredSkill, TriggerMode, apply_context_preferences,
+    build_agent_bare_command, discover_catalog, resolve_cli_context,
 };
-use crate::ai_contexts_view::AiContextsPanelState;
+use crate::ai_contexts_view::{AiContextsPanelState, NamePromptKind};
 use crate::app_state::{
     AppState, CloseTab, CopyAction, CustomizeTab, DetachTabToWindow, FindAction,
     FocusContextSearch, FocusNextPane, FocusPaneDown, FocusPaneLeft, FocusPaneRight, FocusPaneUp,
@@ -58,6 +58,7 @@ pub enum ContextMenuTarget {
     Session { tab_id: u64 },
     SavedSession { session_id: String },
     Skill { skill: DiscoveredSkill },
+    Group { group_id: String },
 }
 
 #[derive(Clone, Debug)]
@@ -221,7 +222,8 @@ impl TermWindow {
             && command.is_none()
             && cwd.is_none()
         {
-            let catalog = discover_catalog(&roots, show_non_hub);
+            let mut catalog = discover_catalog(&roots, show_non_hub);
+            apply_context_preferences(&mut catalog, &cx.global::<AppState>().ai_context_config);
             if let Some(found) = resolve_cli_context(&catalog, &query).cloned() {
                 self.ai_panel.catalog = catalog;
                 self.ai_panel.selected_context_id = Some(found.id.clone());
