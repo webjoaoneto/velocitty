@@ -1,4 +1,4 @@
-//! Token/context stats for the agent footer, read incrementally from a Claude Code transcript (JSONL).
+//! Token/context stats for the agent footer, read incrementally from a JSONL transcript (Claude Code, Copilot CLI or the OpenCode plugin's usage log).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -13,6 +13,7 @@ pub struct TranscriptStats {
     pub model: Option<String>,
     /// Prompt size of the latest assistant turn (input + cache read + cache creation).
     pub context_tokens: u64,
+    session: Option<String>,
 }
 
 impl TranscriptStats {
@@ -75,10 +76,46 @@ impl TranscriptStats {
         if let Some(m) = u.get("model").and_then(|m| m.as_str()) {
             self.model = Some(m.to_string());
         }
-        let id = v.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+        let id = v
+            .get("id")
+            .and_then(|i| i.as_str())
+            .unwrap_or("")
+            .to_string();
         let cached = n("cacheReadTokens");
-        self.per_message
-            .insert(id, n("inputTokens").saturating_sub(cached) + n("outputTokens"));
+        self.per_message.insert(
+            id,
+            n("inputTokens").saturating_sub(cached) + n("outputTokens"),
+        );
+        true
+    }
+
+    /// OpenCode: one `opencode.usage` line per step, written by the velocitty-status plugin.
+    fn apply_opencode(&mut self, v: &serde_json::Value) -> bool {
+        let Some(t) = v.get("tokens") else {
+            return false;
+        };
+        let n = |x: Option<&serde_json::Value>| x.and_then(|x| x.as_u64()).unwrap_or(0);
+        let cache = t.get("cache");
+        let (input, output) = (n(t.get("input")), n(t.get("output")));
+        let (cache_read, cache_write) = (
+            n(cache.and_then(|c| c.get("read"))),
+            n(cache.and_then(|c| c.get("write"))),
+        );
+        let session = v.get("sessionID").and_then(|s| s.as_str());
+        if session.is_some() && self.session.as_deref() != session {
+            self.session = session.map(str::to_string);
+            self.per_message.clear();
+        }
+        if let Some(m) = v.get("model").and_then(|m| m.as_str()) {
+            self.model = Some(m.to_string());
+        }
+        self.context_tokens = input + cache_read + cache_write;
+        let id = v
+            .get("id")
+            .and_then(|i| i.as_str())
+            .unwrap_or("")
+            .to_string();
+        self.per_message.insert(id, input + cache_write + output);
         true
     }
 
@@ -95,6 +132,7 @@ impl TranscriptStats {
         match v.get("type").and_then(|t| t.as_str()) {
             Some("assistant") => {}
             Some("session.usage_record") => return self.apply_copilot(&v),
+            Some("opencode.usage") => return self.apply_opencode(&v),
             _ => return false,
         }
         let Some(msg) = v.get("message") else {
@@ -139,6 +177,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opencode_usage_resets_on_session_switch() {
+        let mut s = TranscriptStats::default();
+        let a = br#"{"type":"opencode.usage","sessionID":"ses_a","id":"m1","model":"qwen","tokens":{"input":590,"output":10,"reasoning":12,"cache":{"read":99400,"write":0}}}"#;
+        assert!(s.apply_line(a));
+        assert_eq!(s.context_pct(), Some(49));
+        assert_eq!(s.session_tokens(), 600);
+        assert_eq!(s.model.as_deref(), Some("qwen"));
+        let b = br#"{"type":"opencode.usage","sessionID":"ses_b","id":"m2","tokens":{"input":100,"output":5,"cache":{"read":0,"write":0}}}"#;
+        assert!(s.apply_line(b));
+        assert_eq!(s.session_tokens(), 105);
+    }
+
+    #[test]
     fn copilot_usage_record() {
         let mut s = TranscriptStats::default();
         let l = br#"{"type":"session.usage_record","id":"x","data":{"usage":{"model":"gpt","inputTokens":100000,"outputTokens":50,"cacheReadTokens":99000}}}"#;
@@ -149,10 +200,15 @@ mod tests {
 
     #[test]
     fn reads_incrementally_and_dedupes_streamed_messages() {
-        let path = std::env::temp_dir().join(format!("velocitty-footer-{}.jsonl", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("velocitty-footer-{}.jsonl", std::process::id()));
         let l1 = r#"{"type":"assistant","message":{"id":"a","model":"claude-opus-5-5","usage":{"input_tokens":2,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100,"output_tokens":5}}}"#;
         let l1b = r#"{"type":"assistant","message":{"id":"a","model":"claude-opus-5-5","usage":{"input_tokens":2,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100,"output_tokens":50}}}"#;
-        std::fs::write(&path, format!("{l1}\n{l1b}\n{{\"type\":\"user\"}}\n{{\"type\":\"assis")).unwrap();
+        std::fs::write(
+            &path,
+            format!("{l1}\n{l1b}\n{{\"type\":\"user\"}}\n{{\"type\":\"assis"),
+        )
+        .unwrap();
         let p = path.to_str().unwrap();
         let mut s = TranscriptStats::default();
         assert!(s.refresh(p));
